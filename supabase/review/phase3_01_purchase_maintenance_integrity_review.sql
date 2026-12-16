@@ -83,7 +83,9 @@ as $$
   limit 1;
 $$;
 
-revoke all on function private.erp_caller_role_info() from public, anon, authenticated;
+grant usage on schema private to authenticated;
+revoke all on function private.erp_caller_role_info() from public, anon;
+grant execute on function private.erp_caller_role_info() to authenticated;
 
 create or replace function private.erp_can_create_maint()
 returns boolean
@@ -119,8 +121,10 @@ as $$
   );
 $$;
 
-revoke all on function private.erp_can_create_maint() from public, anon, authenticated;
-revoke all on function private.erp_can_edit_maint() from public, anon, authenticated;
+revoke all on function private.erp_can_create_maint() from public, anon;
+grant execute on function private.erp_can_create_maint() to authenticated;
+revoke all on function private.erp_can_edit_maint() from public, anon;
+grant execute on function private.erp_can_edit_maint() to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 3. JSONB 문서 행 검증 (rows / items): 행 ID 존재·중복, 수량(numeric(14,3)), 단위
@@ -196,7 +200,8 @@ begin
 end;
 $$;
 
-revoke all on function private.erp_validate_json_doc_rows(text, jsonb) from public, anon, authenticated;
+revoke all on function private.erp_validate_json_doc_rows(text, jsonb) from public, anon;
+grant execute on function private.erp_validate_json_doc_rows(text, jsonb) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 4. 일관된 잠금 순서 및 영향 범위(구매·정비) 연결 수량 검증
@@ -238,7 +243,8 @@ begin
 end;
 $$;
 
-revoke all on function private.erp_lock_purchase_maint_scope(text[], text[]) from public, anon, authenticated;
+revoke all on function private.erp_lock_purchase_maint_scope(text[], text[]) from public, anon;
+grant execute on function private.erp_lock_purchase_maint_scope(text[], text[]) to authenticated;
 
 create or replace function private.erp_validate_scoped_links(
   p_purchase_ids text[],
@@ -357,7 +363,8 @@ begin
 end;
 $$;
 
-revoke all on function private.erp_validate_scoped_links(text[], text[]) from public, anon, authenticated;
+revoke all on function private.erp_validate_scoped_links(text[], text[]) from public, anon;
+grant execute on function private.erp_validate_scoped_links(text[], text[]) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 5. 직접 쓰기·엑셀 반영·복구까지 보호하는 트리거
@@ -606,8 +613,15 @@ security definer
 set search_path = ''
 as $$
 declare
+  v_caller_uid uuid := auth.uid();
   v_rec private.erp_save_idempotency;
 begin
+  if v_caller_uid is null then
+    raise exception 'unauthorized: authentication required for idempotency check' using errcode = '42501';
+  end if;
+  if p_target_table not in ('purchases', 'maints') then
+    raise exception 'invalid idempotency target table: %', coalesce(p_target_table, 'null') using errcode = '22023';
+  end if;
   if nullif(btrim(coalesce(p_request_id, '')), '') is null then
     return null;
   end if;
@@ -620,6 +634,12 @@ begin
 
   if not found then
     return null;
+  end if;
+
+  -- 요청자의 auth.uid()와 created_by가 다르면 다른 사용자의 저장 결과를 절대 반환하지 않음
+  if v_rec.created_by is distinct from v_caller_uid then
+    raise exception 'idempotency_forbidden: 다른 사용자의 요청 식별자(%)에는 접근할 수 없습니다.',
+      btrim(p_request_id) using errcode = '42501';
   end if;
 
   if v_rec.target_table <> p_target_table
@@ -645,27 +665,46 @@ language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  v_caller_uid uuid := auth.uid();
 begin
+  if v_caller_uid is null then
+    raise exception 'unauthorized: authentication required for idempotency store' using errcode = '42501';
+  end if;
+  if p_target_table not in ('purchases', 'maints') then
+    raise exception 'invalid idempotency target table: %', coalesce(p_target_table, 'null') using errcode = '22023';
+  end if;
   if nullif(btrim(coalesce(p_request_id, '')), '') is null then
     return;
+  end if;
+
+  -- 실제 저장 대상 행이 존재하는지 확인 후 기록
+  if p_target_table = 'purchases' and not exists (select 1 from public.purchases where id = p_target_id) then
+    raise exception 'idempotency store target purchase(%) does not exist', p_target_id using errcode = '23503';
+  end if;
+  if p_target_table = 'maints' and not exists (select 1 from public.maints where id = p_target_id) then
+    raise exception 'idempotency store target maintenance(%) does not exist', p_target_id using errcode = '23503';
   end if;
 
   insert into private.erp_save_idempotency (
     request_id, target_table, target_id, payload_hash, response, created_by
   ) values (
-    btrim(p_request_id), p_target_table, p_target_id, p_payload_hash, p_response, auth.uid()
+    btrim(p_request_id), p_target_table, p_target_id, p_payload_hash, p_response, v_caller_uid
   );
 end;
 $$;
 
-revoke all on function private.erp_check_idempotency(text, text, text, text) from public, anon, authenticated;
-revoke all on function private.erp_store_idempotency(text, text, text, text, jsonb) from public, anon, authenticated;
+-- private.erp_save_idempotency 테이블 자체는 비공개 유지, authenticated에는 auth.uid() 검증된 함수만 허용
+revoke all on function private.erp_check_idempotency(text, text, text, text) from public, anon;
+grant execute on function private.erp_check_idempotency(text, text, text, text) to authenticated;
+revoke all on function private.erp_store_idempotency(text, text, text, text, jsonb) from public, anon;
+grant execute on function private.erp_store_idempotency(text, text, text, text, jsonb) to authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 7. 정비 본문 + 구매 연결 단일 트랜잭션 저장 RPC
---    - 명시적 신규 등록(p_is_new=true AND p_expected_version IS NULL)만 INSERT 허용
+--    - p_is_new IS NULL 즉시 차단, 명시적 TRUE(AND p_expected_version IS NULL)만 INSERT 허용
 --    - 삭제된 정비에 대한 오래된 화면 수정 요청 시 재생성 금지(deleted_conflict 40001)
---    - p_request_id 기반 응답 유실 재시도 멱등성 보장 / 상이 내용 차단
+--    - p_request_id 기반 응답 유실 재시도 멱등성 보장 / 타 사용자 접근 및 상이 내용 차단
 --    - 현장직원 maint_new 신규 등록 보존 / 기존 수정 권한 분리
 --    - maints의 "supplyTotal" / "vatTotal" 카멜케이스 컬럼명 정확히 사용
 -- ----------------------------------------------------------------------------
@@ -701,7 +740,10 @@ begin
   if v_maint_id = '' then
     raise exception '정비 ID는 필수입니다.' using errcode = '22023';
   end if;
-  if p_is_new and p_expected_version is not null then
+  if p_is_new is null then
+    raise exception 'p_is_new(신규/수정 구분)는 NULL일 수 없습니다.' using errcode = '22023';
+  end if;
+  if p_is_new is true and p_expected_version is not null then
     raise exception '신규 정비 등록 요청에는 p_expected_version을 전달할 수 없습니다.' using errcode = '22023';
   end if;
   if p_links is null then
@@ -923,7 +965,10 @@ begin
   if v_purchase_id = '' then
     raise exception '구매 ID는 필수입니다.' using errcode = '22023';
   end if;
-  if p_is_new and p_expected_version is not null then
+  if p_is_new is null then
+    raise exception 'p_is_new(신규/수정 구분)는 NULL일 수 없습니다.' using errcode = '22023';
+  end if;
+  if p_is_new is true and p_expected_version is not null then
     raise exception '신규 구매 등록 요청에는 p_expected_version을 전달할 수 없습니다.' using errcode = '22023';
   end if;
 
@@ -949,7 +994,7 @@ begin
 
   if not found then
     -- 수정 요청(p_is_new=false) 또는 기존 버전 전달 요청인데 대상이 삭제된 경우 재생성 차단
-    if not p_is_new or p_expected_version is not null then
+    if p_is_new is not true or p_expected_version is not null then
       raise exception 'deleted_conflict: 수정 대상 구매(%)가 이미 삭제되어 저장할 수 없습니다. 삭제된 데이터 재생성을 차단했습니다.',
         v_purchase_id using errcode = '40001';
     end if;

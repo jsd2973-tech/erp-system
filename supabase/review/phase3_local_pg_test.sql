@@ -598,3 +598,141 @@ begin
 
   raise notice 'PASS T08: repeat restore idempotency, monotonic seq (>=600), missing-vs-null, UNIQUE conflict rollback';
 end $$;
+
+-- ============================================================================
+-- T09. 실제 SET ROLE authenticated / SET ROLE anon 권한 검증 + 타 사용자 멱등성 차단 + p_is_new NULL 차단 + 5개 역할 검증
+-- ============================================================================
+-- 배차관리자(dispatch_admin) 및 기사(driver) 테스트 시드 추가
+insert into auth.users (id, email) values
+  ('55555555-5555-5555-5555-555555555555', 'dispatch_admin@tm.co.kr');
+insert into public.user_permissions (id, email, role, permissions) values
+  ('up-dadmin', 'dispatch_admin@tm.co.kr', 'office', '{}'::jsonb),
+  ('up-driver', 'driver@tm.co.kr', 'field', '{}'::jsonb);
+insert into public.dispatch_admin_users (user_id) values ('55555555-5555-5555-5555-555555555555');
+
+-- A. SET ROLE anon: 모든 저장·휴지통·복구·구버전 배차·내부 멱등 함수 실행 차단 확인
+begin;
+set local role anon;
+do $$
+begin
+  begin
+    perform public.save_purchase_safe('{"id":"anon-p"}'::jsonb, null, true, 'anon-req');
+    raise exception 'T09 anon should not execute save_purchase_safe';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform public.save_maintenance_with_links('{"id":"anon-m"}'::jsonb, '[]'::jsonb, null, true, 'anon-req');
+    raise exception 'T09 anon should not execute save_maintenance_with_links';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform public.restore_erp_backup_atomic('{}'::jsonb);
+    raise exception 'T09 anon should not execute restore_erp_backup_atomic';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform public.save_dispatch_order('{"id":"anon-do"}'::jsonb, array[]::text[]);
+    raise exception 'T09 anon should not execute legacy save_dispatch_order';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform private.erp_check_idempotency('x', 'purchases', 'p1', 'h');
+    raise exception 'T09 anon should not execute private.erp_check_idempotency';
+  exception when insufficient_privilege then null;
+  end;
+  raise notice 'PASS T09-A: SET ROLE anon blocked on all RPCs and private helpers';
+end $$;
+commit;
+
+-- B. SET ROLE authenticated: 실제 authenticated 역할로 SECURITY INVOKER + 멱등성 + 타 사용자 격리 + p_is_new NULL + 5개 역할 검증
+begin;
+set local role authenticated;
+do $$
+declare
+  v_res jsonb;
+begin
+  -- private.erp_save_idempotency 테이블 직접 접근 차단 확인
+  begin
+    perform * from private.erp_save_idempotency;
+    raise exception 'T09 authenticated must NOT read private.erp_save_idempotency directly';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- 사무실직원(office): authenticated 역할로 p_request_id 포함 구매·정비 신규 저장 + 멱등 재시도 성공
+  perform set_config('request.jwt.claim.sub', '22222222-2222-2222-2222-222222222222', true);
+  perform set_config('request.jwt.claims', '{"sub":"22222222-2222-2222-2222-222222222222","email":"office@tm.co.kr"}', true);
+
+  -- p_is_new IS NULL 차단 확인
+  begin
+    perform public.save_purchase_safe('{"id":"p-null-flag","rows":[]}'::jsonb, null, null, 'req-null-1');
+    raise exception 'T09 p_is_new=NULL should fail on save_purchase_safe';
+  exception when data_exception then null;
+  end;
+  begin
+    perform public.save_maintenance_with_links('{"id":"m-null-flag","items":[]}'::jsonb, '[]'::jsonb, null, null, 'req-null-2');
+    raise exception 'T09 p_is_new=NULL should fail on save_maintenance_with_links';
+  exception when data_exception then null;
+  end;
+
+  v_res := public.save_purchase_safe(
+    jsonb_build_object('id', 'p-auth-1', 'date', '2026-12-16', 'vendor', '권한검증', 'rows', jsonb_build_array(jsonb_build_object('id', 'pr1', 'qty', 5))),
+    null, true, 'req-auth-office-1'
+  );
+  if (v_res ->> 'ok')::boolean is not true then raise exception 'T09 authenticated save_purchase_safe failed'; end if;
+
+  v_res := public.save_purchase_safe(
+    jsonb_build_object('id', 'p-auth-1', 'date', '2026-12-16', 'vendor', '권한검증', 'rows', jsonb_build_array(jsonb_build_object('id', 'pr1', 'qty', 5))),
+    null, true, 'req-auth-office-1'
+  );
+  if (v_res ->> 'idempotent_replay')::boolean is not true then raise exception 'T09 authenticated idempotent replay failed'; end if;
+
+  -- 다른 사용자(admin)가 office의 request_id로 재전송 시 타 사용자 결과 반환 금지(42501 idempotency_forbidden)
+  perform set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);
+  perform set_config('request.jwt.claims', '{"sub":"11111111-1111-1111-1111-111111111111","email":"admin@tm.co.kr"}', true);
+  begin
+    perform public.save_purchase_safe(
+      jsonb_build_object('id', 'p-auth-1', 'date', '2026-12-16', 'vendor', '권한검증', 'rows', jsonb_build_array(jsonb_build_object('id', 'pr1', 'qty', 5))),
+      null, true, 'req-auth-office-1'
+    );
+    raise exception 'T09 cross-user idempotency replay must be blocked!';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- 현장직원(field, maint_new=true): 신규 정비 등록 허용 / 수정·휴지통·복구 차단
+  perform set_config('request.jwt.claim.sub', '33333333-3333-3333-3333-333333333333', true);
+  perform set_config('request.jwt.claims', '{"sub":"33333333-3333-3333-3333-333333333333","email":"field@tm.co.kr"}', true);
+  v_res := public.save_maintenance_with_links(
+    jsonb_build_object('id', 'm-auth-field', 'date', '2026-12-16', 'title', '현장등록', 'items', '[]'::jsonb),
+    '[]'::jsonb, null, true, 'req-auth-field-1'
+  );
+  if (v_res ->> 'ok')::boolean is not true then raise exception 'T09 field maint_new failed under SET ROLE authenticated'; end if;
+  begin
+    perform public.move_record_to_trash_atomic('maints', '정비', 'm-auth-field', '', '');
+    raise exception 'T09 field should not move to trash';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- 기사(driver, maint_new 없음): 정비 등록·복구 차단
+  perform set_config('request.jwt.claim.sub', '44444444-4444-4444-4444-444444444444', true);
+  perform set_config('request.jwt.claims', '{"sub":"44444444-4444-4444-4444-444444444444","email":"driver@tm.co.kr"}', true);
+  begin
+    perform public.save_maintenance_with_links(
+      jsonb_build_object('id', 'm-auth-driver', 'date', '2026-12-16', 'title', '기사시도', 'items', '[]'::jsonb),
+      '[]'::jsonb, null, true, 'req-auth-driver-1'
+    );
+    raise exception 'T09 driver should not create maint';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- 배차관리자(dispatch_admin_users): 백업 복구 허용 확인
+  perform set_config('request.jwt.claim.sub', '55555555-5555-5555-5555-555555555555', true);
+  perform set_config('request.jwt.claims', '{"sub":"55555555-5555-5555-5555-555555555555","email":"dispatch_admin@tm.co.kr"}', true);
+  v_res := public.restore_erp_backup_atomic(
+    jsonb_build_object('vendors', jsonb_build_array(jsonb_build_object('id', 'v-dadmin', 'name', '배차관리자복구'))),
+    '{}'::jsonb
+  );
+  if (v_res ->> 'ok')::boolean is not true then raise exception 'T09 dispatch_admin restore failed'; end if;
+
+  raise notice 'PASS T09-B: SET ROLE authenticated verified across 5 roles + cross-user idempotency blocked + p_is_new NULL blocked';
+end $$;
+commit;

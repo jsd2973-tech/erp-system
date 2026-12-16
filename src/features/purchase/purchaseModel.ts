@@ -59,6 +59,9 @@ export const toPurchase = (value: unknown): Purchase => {
       ? String(p.received_date ?? p.receivedDate ?? "") : "",
     image_url: imageUrl as string,
     image_urls: (p.image_urls || (imageUrl ? [imageUrl] : [])) as string[],
+    ...(p.row_version !== undefined && p.row_version !== null && Number.isFinite(Number(p.row_version))
+      ? { row_version: Number(p.row_version) }
+      : {}),
   };
 };
 

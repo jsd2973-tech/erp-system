@@ -72,6 +72,7 @@ import {
   fromQuantityMilli,
   toQuantityMilli,
   validateLinkedPurchaseRowsForEdit,
+  validateMaintenanceSaveLinks,
 } from "./features/maintenance/maintenancePurchaseModel";
 import {
   createUploadSessionGuard,
@@ -103,6 +104,14 @@ import {
   parseBackupJson,
   validateAndPlanRestore,
 } from "./features/backup/backupRestore";
+import {
+  createAtomicRequestId,
+  executeAtomicMaintenanceSaveRpc,
+  executeAtomicMoveToTrash,
+  executeAtomicPurchaseSave,
+  executeAtomicRestoreFromTrash,
+  isAtomicErpEnabled,
+} from "./features/integrity/atomicErpClient";
 import { completeMaintenanceSchedule } from "./features/maintenance/maintenanceSchedule";
 import { createMaintenanceService } from "./features/maintenance/maintenanceService";
 import { createMaintenancePurchaseLinkService } from "./features/maintenance/maintenancePurchaseLinkService";
@@ -1376,6 +1385,8 @@ export default function App() {
   const [purchasePaymentSavingId, setPurchasePaymentSavingId] = useState("");
   const [purchaseDraftReady, setPurchaseDraftReady] = useState(false);
   const purchaseSavingRef = useRef(false);
+  const purchaseSaveRequestIdRef = useRef("");
+  const pendingNewPurchaseIdRef = useRef("");
   const [purchaseEntryPopupOpen, setPurchaseEntryPopupOpen] = useState(false);
   const [purchaseSearch, setPurchaseSearch] = useState<PurchaseSearch>({ from: "", to: "", vendor: "", warehouse: "", item: "", taxInvoice: "", paymentStatus: "", receiptStatus: "" });
   const [purchasePriceHistoryModal, setPurchasePriceHistoryModal] = useState<PurchasePriceHistory | null>(null);
@@ -1389,6 +1400,8 @@ export default function App() {
   const [maintUploading, setMaintUploading] = useState(false);
   const [maintDraftReady, setMaintDraftReady] = useState(false);
   const maintSavingRef = useRef(false);
+  const maintSaveRequestIdRef = useRef("");
+  const pendingNewMaintIdRef = useRef("");
   const maintUploadSessionRef = useRef(createUploadSessionGuard());
   const [maintSaveError, setMaintSaveError] = useState("");
   const [maintSearch, setMaintSearch] = useState({ from: "", to: "", warehouse: "", keyword: "" });
@@ -2647,6 +2660,8 @@ export default function App() {
     setRows([emptyRow()]);
     setEditingPurchaseId("");
     setLinkingReceiptPhotoId("");
+    purchaseSaveRequestIdRef.current = "";
+    pendingNewPurchaseIdRef.current = "";
     clearPurchaseDraft();
   };
 
@@ -2711,8 +2726,15 @@ export default function App() {
       const existingPurchase = editingPurchaseId
         ? purchases.find((purchase) => purchase.id === editingPurchaseId)
         : undefined;
+      const isNewPurchase = !editingPurchaseId;
+      if (isNewPurchase && !pendingNewPurchaseIdRef.current) {
+        pendingNewPurchaseIdRef.current = uid();
+      }
+      if (!purchaseSaveRequestIdRef.current) {
+        purchaseSaveRequestIdRef.current = createAtomicRequestId("purchase");
+      }
       const payload: Purchase = {
-        id: editingPurchaseId || uid(),
+        id: editingPurchaseId || pendingNewPurchaseIdRef.current,
         ...purchaseHeader,
         date: purchaseHeader.date || getTodayKey(),
         rows: validRows,
@@ -2744,20 +2766,30 @@ export default function App() {
         return alert("정비에 연결된 구매 품목의 품목명은 변경할 수 없습니다. 규격은 변경할 수 있습니다.");
       }
       const loadRevision = purchaseReceipt.getLoadRevision();
-      const saveResponse = editingPurchaseId
-        ? await purchaseService.updatePurchaseDetails(payload)
-        : await purchaseService.createPurchaseRecord(payload);
-      if (saveResponse.error) return alert(`구매 저장 실패: ${saveResponse.error.message}`);
-      const persistedPurchase = saveResponse.data ? toPurchase(saveResponse.data) : payload;
+      const saveResult = await executeAtomicPurchaseSave({
+        enabled: isAtomicErpEnabled(),
+        purchaseDbPayload: fromPurchase(payload),
+        isNew: isNewPurchase,
+        expectedVersion: isNewPurchase ? null : (existingPurchase?.row_version ?? 1),
+        requestId: purchaseSaveRequestIdRef.current,
+        rpcSavePurchaseSafe: (args) => supabase.rpc("save_purchase_safe", args),
+        legacySave: () => (editingPurchaseId
+          ? purchaseService.updatePurchaseDetails(payload)
+          : purchaseService.createPurchaseRecord(payload)),
+      });
+      if (!saveResult.ok) return alert(saveResult.message);
+      const persistedPurchase = saveResult.data ? toPurchase(saveResult.data) : payload;
       const syncedPurchase = purchaseReceipt.reconcileLoaded([persistedPurchase], loadRevision)[0] || persistedPurchase;
       setPurchases((prev) => (editingPurchaseId ? prev.map((p) => (p.id === editingPurchaseId ? syncedPurchase : p)) : [syncedPurchase, ...prev]));
-      await addActivityLog({
-        module: "구매",
-        action: editingPurchaseId ? "수정" : "등록",
-        target_id: syncedPurchase.id,
-        target_title: `${syncedPurchase.vendor || "-"} / ${getPurchaseItemSummary(syncedPurchase)}`,
-        detail: `${syncedPurchase.date || "-"} · ${syncedPurchase.warehouse || "-"} · ${money(syncedPurchase.total)}원`,
-      });
+      if (!saveResult.idempotentReplay) {
+        await addActivityLog({
+          module: "구매",
+          action: editingPurchaseId ? "수정" : "등록",
+          target_id: syncedPurchase.id,
+          target_title: `${syncedPurchase.vendor || "-"} / ${getPurchaseItemSummary(syncedPurchase)}`,
+          detail: `${syncedPurchase.date || "-"} · ${syncedPurchase.warehouse || "-"} · ${money(syncedPurchase.total)}원`,
+        });
+      }
       if (linkingReceiptPhotoId) {
         await markReceiptPhotoProcessed(linkingReceiptPhotoId);
         setLinkingReceiptPhotoId("");
@@ -3576,6 +3608,8 @@ export default function App() {
   const editPurchase = (p: Purchase) => {
     setMenuTab("new");
     setLinkingReceiptPhotoId("");
+    purchaseSaveRequestIdRef.current = "";
+    pendingNewPurchaseIdRef.current = "";
     setEditingPurchaseId(p.id);
     setPurchaseHeader({ date: p.date || "", vendor: p.vendor || "", warehouse: p.warehouse || "", image_urls: p.image_urls || (p.image_url ? [p.image_url] : []) });
     setRows((p.rows || []).map((r) => ({ ...r, id: String(r.id || uid()) })));
@@ -4039,6 +4073,8 @@ const purchasePriceHistoryMap = useMemo(
     closeMaintPurchaseLinkModal();
     setEditingMaintId("");
     setPendingSavedMaint(null);
+    maintSaveRequestIdRef.current = "";
+    pendingNewMaintIdRef.current = "";
     setLinkingMaintenancePhotoId("");
     setMaintSaveError("");
     setMaintReturnTab("maint_list");
@@ -4171,6 +4207,119 @@ const purchasePriceHistoryMap = useMemo(
     setMaintSaving(true);
 
     try {
+      if (isAtomicErpEnabled()) {
+        const isNewMaint = !editingMaintId;
+        if (isNewMaint && !pendingNewMaintIdRef.current) {
+          pendingNewMaintIdRef.current = uid();
+        }
+        if (!maintSaveRequestIdRef.current) {
+          maintSaveRequestIdRef.current = createAtomicRequestId("maint");
+        }
+        const targetMaintId = editingMaintId || pendingNewMaintIdRef.current;
+        const existingMaint = editingMaintId ? maints.find((item) => item.id === editingMaintId) : undefined;
+        const validItemIds = new Set(validMaintItems.map((row) => row.id));
+        const normalizedDraftLinks = maintPurchaseLinksDraft
+          .filter((link) => validItemIds.has(link.maintenance_row_id) && numericValue(link.used_qty) > 0)
+          .map((link) => ({
+            ...link,
+            maintenance_id: targetMaintId,
+            used_qty: numericValue(link.used_qty),
+            unit_price_snapshot: numericValue(link.unit_price_snapshot),
+            maintenance_date_snapshot: maintForm.date || getTodayKey(),
+            maintenance_equipment_snapshot: maintForm.warehouse || "",
+            maintenance_title_snapshot: maintForm.title || "",
+          }));
+
+        const linkValidation = validateMaintenanceSaveLinks({
+          validItems: validMaintItems,
+          nextLinks: normalizedDraftLinks,
+          otherMaintenanceLinks: maintenancePurchaseLinks.filter((link) => link.maintenance_id !== targetMaintId),
+          purchases,
+        });
+        if (!linkValidation.valid) {
+          setMaintSaveError(linkValidation.message);
+          alert(linkValidation.message);
+          return;
+        }
+
+        const imageUrls = maintForm.image_urls || [];
+        const maintPayload = {
+          id: targetMaintId,
+          date: maintForm.date || getTodayKey(),
+          warehouse: maintForm.warehouse || "",
+          manager: maintForm.manager || "",
+          title: maintForm.title || "",
+          detail: maintForm.detail || "",
+          cost: maintGrandTotal,
+          items: validMaintItems,
+          supplyTotal: maintSupplyTotal,
+          vatTotal: maintVatTotal,
+          total: maintGrandTotal,
+          image_url: imageUrls[0] || "",
+          image_urls: imageUrls,
+          ...maintenanceEquipmentFields(maintForm),
+        };
+
+        const atomicRes = await executeAtomicMaintenanceSaveRpc<Maint, MaintenancePurchaseLink>({
+          enabled: true,
+          maintDbPayload: maintPayload,
+          linksDbPayload: normalizedDraftLinks.map((link) => ({
+            ...(link.id ? { id: link.id } : {}),
+            maintenance_id: targetMaintId,
+            maintenance_row_id: link.maintenance_row_id,
+            purchase_id: link.purchase_id,
+            purchase_row_id: link.purchase_row_id,
+            item_name: link.item_name,
+            spec: link.spec,
+            used_qty: link.used_qty,
+            unit_price_snapshot: link.unit_price_snapshot,
+            purchase_date_snapshot: link.purchase_date_snapshot,
+            vendor_snapshot: link.vendor_snapshot,
+            maintenance_date_snapshot: link.maintenance_date_snapshot,
+            maintenance_equipment_snapshot: link.maintenance_equipment_snapshot,
+            maintenance_title_snapshot: link.maintenance_title_snapshot,
+          })),
+          isNew: isNewMaint,
+          expectedVersion: isNewMaint ? null : (existingMaint?.row_version ?? 1),
+          requestId: maintSaveRequestIdRef.current,
+          rpcSaveMaintenanceWithLinks: (args) => supabase.rpc("save_maintenance_with_links", args),
+          legacySave: async () => ({ ok: false, message: "disabled" }),
+        });
+
+        if (!atomicRes.ok) {
+          setMaintSaveError(atomicRes.message);
+          alert(atomicRes.message);
+          return;
+        }
+
+        const persistedMaint = (atomicRes.maintenance || maintPayload) as Maint;
+        const persistedLinks = (atomicRes.links || []).map(toMaintenancePurchaseLink);
+        setMaints((prev) => upsertMaintenanceInList(prev, persistedMaint));
+        setMaintenancePurchaseLinks((prev) => [
+          ...prev.filter((link) => link.maintenance_id !== targetMaintId),
+          ...persistedLinks,
+        ]);
+
+        if (!atomicRes.idempotentReplay) {
+          await addActivityLog({
+            module: "정비",
+            action: isNewMaint ? "등록" : "수정",
+            target_id: targetMaintId,
+            target_title: `${persistedMaint.warehouse || "-"} / ${persistedMaint.title || "-"}`,
+            detail: `${persistedMaint.date || "-"} · ${money(Number(persistedMaint.total || 0))}원`,
+          });
+        }
+        if (linkingMaintenancePhotoId) {
+          await markMaintenancePhotoProcessed(linkingMaintenancePhotoId);
+          setLinkingMaintenancePhotoId("");
+        }
+
+        clearMaintForm();
+        showToast(isNewMaint ? "정비내역을 저장했습니다." : "정비내역을 수정했습니다.");
+        setMenuTab(canAccessTab(maintReturnTab) ? maintReturnTab : "maint_list");
+        return;
+      }
+
       const saveResult = await executeMaintenanceSave({
         editingMaintId,
         pendingSaved: pendingSavedMaint,
@@ -4211,8 +4360,9 @@ const purchasePriceHistoryMap = useMemo(
       clearMaintForm();
       showToast(saveResult.wasEditing ? "정비내역을 수정했습니다." : "정비내역을 저장했습니다.");
       setMenuTab(canAccessTab(maintReturnTab) ? maintReturnTab : "maint_list");
-    } catch (error: any) {
-      const message = error?.message ? `정비 저장 중 오류: ${error.message}` : "정비 저장 중 알 수 없는 오류가 발생했습니다.";
+    } catch (error: unknown) {
+      const errMsg = error instanceof Error ? error.message : "";
+      const message = errMsg ? `정비 저장 중 오류: ${errMsg}` : "정비 저장 중 알 수 없는 오류가 발생했습니다.";
       setMaintSaveError(message);
       alert(message);
     } finally {
@@ -4258,6 +4408,8 @@ const purchasePriceHistoryMap = useMemo(
     clearMaintDraft();
     setLinkingMaintenancePhotoId("");
     setPendingSavedMaint(null);
+    maintSaveRequestIdRef.current = "";
+    pendingNewMaintIdRef.current = "";
     setEditingMaintId(m.id);
     setMaintForm({
       ...editData.form,
@@ -4316,18 +4468,33 @@ const purchasePriceHistoryMap = useMemo(
     }
     if (!confirm("구매내역을 휴지통으로 이동할까요?")) return;
 
-    const ok = await moveToTrash({
-      source_table: "purchases",
+    const trashRes = await executeAtomicMoveToTrash({
+      enabled: isAtomicErpEnabled(),
+      sourceTable: "purchases",
       module: "구매",
-      record_id: id,
+      recordId: id,
       title: `${target.vendor || "-"} / ${getPurchaseItemSummary(target)}`,
       detail: `${target.date || "-"} · ${target.warehouse || "-"} · ${money(target.total)}원`,
-      data: fromPurchase(target),
+      rpcMoveToTrash: (args) => supabase.rpc("move_record_to_trash_atomic", args),
+      legacyMoveToTrash: async () => {
+        const ok = await moveToTrash({
+          source_table: "purchases",
+          module: "구매",
+          record_id: id,
+          title: `${target.vendor || "-"} / ${getPurchaseItemSummary(target)}`,
+          detail: `${target.date || "-"} · ${target.warehouse || "-"} · ${money(target.total)}원`,
+          data: fromPurchase(target),
+        });
+        if (!ok) return { ok: false, message: "" };
+        const { error } = await purchaseService.deletePurchaseRecord(id);
+        if (error) return { ok: false, message: `구매 삭제 실패: ${error.message}` };
+        return { ok: true };
+      },
     });
-    if (!ok) return;
-
-    const { error } = await purchaseService.deletePurchaseRecord(id);
-    if (error) return alert(`구매 삭제 실패: ${error.message}`);
+    if (!trashRes.ok) {
+      if (trashRes.message) alert(trashRes.message);
+      return;
+    }
     setPurchases((prev) => prev.filter((p) => p.id !== id));
     await addActivityLog({ module: "구매", action: "휴지통 이동", target_id: id, target_title: target.vendor || "", detail: getPurchaseItemSummary(target) });
   };
@@ -4340,30 +4507,46 @@ const purchasePriceHistoryMap = useMemo(
     if (linkedRowsError) return alert(`정비 구매연결 확인 실패: ${linkedRowsError.message}`);
     if (!confirm("정비내역을 휴지통으로 이동할까요?")) return;
 
-    const ok = await moveToTrash({
-      source_table: "maints",
+    const trashRes = await executeAtomicMoveToTrash({
+      enabled: isAtomicErpEnabled(),
+      sourceTable: "maints",
       module: "정비",
-      record_id: id,
+      recordId: id,
       title: target.title || "",
       detail: `${target.date || "-"} · ${target.warehouse || "-"}`,
-      data: {
-        ...target,
-        __maintenance_purchase_links: (linkedRows || []).map(toMaintenancePurchaseLink),
+      rpcMoveToTrash: (args) => supabase.rpc("move_record_to_trash_atomic", args),
+      legacyMoveToTrash: async () => {
+        const ok = await moveToTrash({
+          source_table: "maints",
+          module: "정비",
+          record_id: id,
+          title: target.title || "",
+          detail: `${target.date || "-"} · ${target.warehouse || "-"}`,
+          data: {
+            ...target,
+            __maintenance_purchase_links: (linkedRows || []).map(toMaintenancePurchaseLink),
+          },
+        });
+        if (!ok) return { ok: false, message: "" };
+
+        if ((linkedRows || []).length) {
+          const { error: linkDeleteError } = await maintenancePurchaseLinkService.deleteForMaintenance(id);
+          if (linkDeleteError) return { ok: false, message: `정비 구매연결 삭제 실패: ${linkDeleteError.message}` };
+        }
+
+        const { error } = await maintenanceService.deleteMaintenance(id);
+        if (error) {
+          if ((linkedRows || []).length) {
+            await maintenancePurchaseLinkService.restoreRawLinks(linkedRows || []);
+          }
+          return { ok: false, message: `정비 삭제 실패: ${error.message}` };
+        }
+        return { ok: true };
       },
     });
-    if (!ok) return;
-
-    if ((linkedRows || []).length) {
-      const { error: linkDeleteError } = await maintenancePurchaseLinkService.deleteForMaintenance(id);
-      if (linkDeleteError) return alert(`정비 구매연결 삭제 실패: ${linkDeleteError.message}`);
-    }
-
-    const { error } = await maintenanceService.deleteMaintenance(id);
-    if (error) {
-      if ((linkedRows || []).length) {
-        await maintenancePurchaseLinkService.restoreRawLinks(linkedRows || []);
-      }
-      return alert(`정비 삭제 실패: ${error.message}`);
+    if (!trashRes.ok) {
+      if (trashRes.message) alert(trashRes.message);
+      return;
     }
     setMaints((prev) => prev.filter((m) => m.id !== id));
     setMaintenancePurchaseLinks((prev) => prev.filter((link) => link.maintenance_id !== id));
@@ -4649,29 +4832,38 @@ const purchasePriceHistoryMap = useMemo(
     if (!isAdmin) return alert("관리자만 복구할 수 있습니다.");
     if (!confirm(`${record.title || record.module} 항목을 복구할까요?`)) return;
 
-    const restoreData = record.source_table === "maints" && record.data && typeof record.data === "object"
-      ? { ...record.data }
-      : record.data;
-    const maintenanceLinks: MaintenancePurchaseLink[] = record.source_table === "maints" && restoreData && Array.isArray(restoreData.__maintenance_purchase_links)
-      ? restoreData.__maintenance_purchase_links.map((link: any) => toMaintenancePurchaseLink(link))
-      : [];
-    if (restoreData && typeof restoreData === "object") delete restoreData.__maintenance_purchase_links;
+    const restoreRes = await executeAtomicRestoreFromTrash({
+      enabled: isAtomicErpEnabled(),
+      trashId: record.id,
+      rpcRestoreFromTrash: (args) => supabase.rpc("restore_deleted_record_atomic", args),
+      legacyRestoreFromTrash: async () => {
+        const restoreData = record.source_table === "maints" && record.data && typeof record.data === "object"
+          ? { ...record.data }
+          : record.data;
+        const maintenanceLinks: MaintenancePurchaseLink[] = record.source_table === "maints" && restoreData && Array.isArray(restoreData.__maintenance_purchase_links)
+          ? restoreData.__maintenance_purchase_links.map((link: unknown) => toMaintenancePurchaseLink(link))
+          : [];
+        if (restoreData && typeof restoreData === "object") delete restoreData.__maintenance_purchase_links;
 
-    const { error: restoreError } = record.source_table === "maints"
-      ? await maintenanceService.restoreMaintenance(restoreData)
-      : await supabase.from(record.source_table).upsert(restoreData);
-    if (restoreError) return alert(`복구 실패: ${restoreError.message}`);
+        const { error: restoreError } = record.source_table === "maints"
+          ? await maintenanceService.restoreMaintenance(restoreData)
+          : await supabase.from(record.source_table).upsert(restoreData);
+        if (restoreError) return { ok: false, message: `복구 실패: ${restoreError.message}` };
 
-    if (record.source_table === "maints" && maintenanceLinks.length) {
-      const { error: linkRestoreError } = await maintenancePurchaseLinkService.restoreMaintenanceLinks(record.record_id, maintenanceLinks);
-      if (linkRestoreError) {
-        await maintenanceService.deleteMaintenance(record.record_id);
-        return alert(`정비는 복구되었지만 구매연결 복구에 실패했습니다: ${linkRestoreError.message}`);
-      }
-    }
+        if (record.source_table === "maints" && maintenanceLinks.length) {
+          const { error: linkRestoreError } = await maintenancePurchaseLinkService.restoreMaintenanceLinks(record.record_id, maintenanceLinks);
+          if (linkRestoreError) {
+            await maintenanceService.deleteMaintenance(record.record_id);
+            return { ok: false, message: `정비는 복구되었지만 구매연결 복구에 실패했습니다: ${linkRestoreError.message}` };
+          }
+        }
 
-    const { error: deleteTrashError } = await supabase.from("deleted_records").delete().eq("id", record.id);
-    if (deleteTrashError) return alert(`휴지통 정리 실패: ${deleteTrashError.message}`);
+        const { error: deleteTrashError } = await supabase.from("deleted_records").delete().eq("id", record.id);
+        if (deleteTrashError) return { ok: false, message: `휴지통 정리 실패: ${deleteTrashError.message}` };
+        return { ok: true };
+      },
+    });
+    if (!restoreRes.ok) return alert(restoreRes.message);
 
     await addActivityLog({
       module: record.module,
@@ -8762,11 +8954,24 @@ function BackupPermissionPage({
         return;
       }
 
+      const hasUserPermissionsRestore = plan.tablePlans.some((entry) => entry.spec.table === "user_permissions" && entry.totalRows > 0);
+      if (
+        hasUserPermissionsRestore
+        && !confirm("백업에 사용자 권한(user_permissions) 데이터가 포함되어 있습니다. 관리자 계정이 유지되는지 확인했으며 권한 데이터까지 함께 복구할까요?")
+      ) {
+        return;
+      }
+
       const execution = await executeRestorePlan({
         plan,
         callerIsAdmin: Boolean(isAdmin),
         rpcRestoreAtomic: (payloadByTable) =>
-          supabase.rpc("restore_erp_backup_atomic", { p_payload: payloadByTable }),
+          supabase.rpc("restore_erp_backup_atomic", {
+            p_payload: payloadByTable,
+            p_options: {
+              allow_user_permissions_restore: hasUserPermissionsRestore,
+            },
+          }),
         allowNonAtomicFallback: false,
       });
 
