@@ -88,6 +88,7 @@ import {
   collectAllAttachmentReferences,
   computeSafeCleanupCandidates,
   downloadBackupAttachments,
+  formatCleanupConfirmation,
 } from "./features/backup/backupAttachments";
 import {
   executeRestorePlan,
@@ -6605,6 +6606,7 @@ const purchasePriceHistoryMap = useMemo(
 
         {menuTab === "backup_permissions" && (
           <BackupPermissionPage
+            isAdmin={isAdmin}
             purchases={purchases}
             maints={maints}
             cardUses={cardUses}
@@ -8355,10 +8357,14 @@ function SiteNoticePage({
 
 
 function BackupPermissionPage({
+  isAdmin,
   purchases,
   maints,
   cardUses,
   maintenanceSchedules,
+  purchaseDraft,
+  maintenanceDraft,
+  cardDraft,
   userPermissions,
   activityLogs,
   deletedRecords,
@@ -8605,6 +8611,8 @@ function BackupPermissionPage({
       const cleanupResult = computeSafeCleanupCandidates({
         storageObjects,
         snapshotData: freshSnapshot.data,
+        snapshotComplete: true,
+        activeDraftUrls: getActiveDraftAttachmentUrls(),
       });
 
       setStorageCleanupCandidates(cleanupResult.candidates);
@@ -8623,27 +8631,37 @@ function BackupPermissionPage({
     }
   };
 
+  const getActiveDraftAttachmentUrls = () => [
+    ...(Array.isArray(purchaseDraft?.image_urls) ? purchaseDraft.image_urls : []),
+    ...(purchaseDraft?.image_url ? [purchaseDraft.image_url] : []),
+    ...(Array.isArray(maintenanceDraft?.image_urls) ? maintenanceDraft.image_urls : []),
+    ...(maintenanceDraft?.image_url ? [maintenanceDraft.image_url] : []),
+    ...(Array.isArray(cardDraft?.image_urls) ? cardDraft.image_urls : []),
+    ...(cardDraft?.image_url ? [cardDraft.image_url] : []),
+  ].filter((url): url is string => typeof url === "string" && url.trim().length > 0);
+
   const deleteUnusedAttachments = async () => {
     if (storageCleanupBusy || !storageCleanupCandidates.length) return;
 
     setStorageCleanupBusy(true);
     try {
-      // 삭제 직전에도 DB 전체 스냅샷을 재조회해 휴지통·과거·현재 사용 중인 파일과 불확실한 파일을 보호한다.
+      // 삭제 직전에도 DB 전체 스냅샷(건수 검증 포함) + 작성 중 초안을 재조회해 참조 중인 파일을 보호한다.
       const freshSnapshot = await fetchFullBackupSnapshot(supabase, "");
       const rechecked = computeSafeCleanupCandidates({
         storageObjects: storageCleanupCandidates,
         snapshotData: freshSnapshot.data,
+        snapshotComplete: true,
+        activeDraftUrls: getActiveDraftAttachmentUrls(),
       });
       const safeCandidates = rechecked.candidates;
-      const totalBytes = safeCandidates.reduce((sum, item) => sum + item.size, 0);
 
       if (!safeCandidates.length) {
         setStorageCleanupCandidates([]);
-        showToast("현재 자료 또는 휴지통에서 참조 중인 파일은 보호되어 삭제하지 않았습니다.");
+        showToast("현재 자료·초안·휴지통에서 참조 중인 파일은 보호되어 삭제하지 않았습니다.");
         return;
       }
 
-      if (!confirm(`7일 이상 사용되지 않은 첨부파일 ${safeCandidates.length}개(${formatStorageSize(totalBytes)})를 완전히 삭제할까요? 이 작업은 되돌릴 수 없습니다.`)) {
+      if (!confirm(formatCleanupConfirmation(safeCandidates, formatStorageSize))) {
         return;
       }
 
@@ -8681,6 +8699,7 @@ function BackupPermissionPage({
   };
 
   const restoreJsonBackup = async () => {
+    if (!isAdmin) return alert("백업 복구는 관리자만 실행할 수 있습니다.");
     if (!restoreFile) return alert("복구할 JSON 백업 파일을 선택하세요.");
     if (restoreBusy) return;
 
@@ -8694,27 +8713,23 @@ function BackupPermissionPage({
         return;
       }
 
-      // 복구 전 현재 DB 최신 상태를 조회하여 예상 변경 건수 및 참조 무결성·연결 수량을 사전 검증한다.
+      // 복구 전 현재 DB 최신 전체 상태를 조회하여 기존 DB 포함 연결 수량·고유키 충돌·예상 변경 건수를 사전 검증한다.
       const currentSnapshot = await fetchFullBackupSnapshot(supabase, "");
-      const existingIdsByTable: Record<string, Set<string>> = {};
+      const existingRowsByTable: Record<string, Record<string, unknown>[]> = {};
       for (const spec of BACKUP_TABLE_SPECS) {
-        const rows = (currentSnapshot.data[spec.table] || currentSnapshot.data[spec.exportKey] || []) as Array<Record<string, unknown>>;
-        existingIdsByTable[spec.table] = new Set(rows.map((r) => String(r[spec.primaryKey] || "")).filter(Boolean));
+        const rows = (currentSnapshot.data[spec.table] || currentSnapshot.data[spec.exportKey] || []) as Record<string, unknown>[];
+        existingRowsByTable[spec.table] = rows;
       }
-      const existingPurchasesList = ((currentSnapshot.data.purchases || []) as unknown[]).map(toPurchase);
-      const existingMaintIds = existingIdsByTable.maints || new Set<string>();
 
       const plan = validateAndPlanRestore({
         parsedTables: parsed.tables,
-        existingIdsByTable,
-        existingPurchases: existingPurchasesList,
-        existingMaintIds,
+        existingRowsByTable,
       });
 
       if (!plan.valid) {
         const errorLines = plan.errors
           .slice(0, 10)
-          .map((issue) => `- [${issue.table}] ${issue.message}`)
+          .map((issue) => `- [${issue.table}] ${issue.message}${issue.resolution ? ` (해결: ${issue.resolution})` : ""}`)
           .join("\n");
         const more = plan.errors.length > 10 ? `\n...외 ${plan.errors.length - 10}건` : "";
         alert(`백업 파일 사전 검증에 실패하여 복구를 중단했습니다(DB 변경 없음).\n\n${errorLines}${more}`);
@@ -8722,21 +8737,24 @@ function BackupPermissionPage({
       }
 
       const summary = formatRestorePlanSummary(plan);
-      if (!confirm(`사전 검증을 통과했습니다. 아래 내용으로 복구를 진행할까요?\n\n${summary}`)) {
+      if (!confirm(`사전 검증을 통과했습니다. 아래 내용으로 원자적 복구(restore_erp_backup_atomic)를 실행할까요?\n\n${summary}`)) {
         return;
       }
 
       const execution = await executeRestorePlan({
         plan,
-        upsertTableRows: (table, rows) => upsertInChunks(table, rows, 500),
+        callerIsAdmin: Boolean(isAdmin),
+        rpcRestoreAtomic: (payloadByTable) =>
+          supabase.rpc("restore_erp_backup_atomic", { p_payload: payloadByTable }),
+        allowNonAtomicFallback: false,
       });
 
       if (!execution.ok) {
         const appliedSummary = execution.appliedTables.length
           ? `\n\n이미 반영된 테이블(${execution.appliedTables.length}개): ${execution.appliedTables.map((t) => `${t.label}(${t.count}건)`).join(", ")}`
-          : "\n\n아직 DB에 반영된 테이블은 없습니다.";
+          : "\n\nDB에 반영된 변경사항은 없습니다.";
         throw new Error(
-          `${execution.failedTable?.label || execution.failedTable?.table} 복구 실패: ${execution.failedTable?.error}${appliedSummary}`,
+          `${execution.failedTable?.label || execution.failedTable?.table} 복구 중단: ${execution.failedTable?.error}${appliedSummary}`,
         );
       }
 

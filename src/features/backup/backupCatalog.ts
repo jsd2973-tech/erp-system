@@ -88,48 +88,98 @@ export type FullBackupSnapshot = {
   data: Record<string, unknown[]>;
 };
 
+export type BackupFetchResult = {
+  rows: Record<string, unknown>[];
+  expectedCount: number | null;
+  pagesFetched: number;
+};
+
 /**
- * 1,000건 초과 테이블도 누락·경계 중복 없이 조회한다.
- * orderColumn 외에 primaryKey("id") 보조 정렬을 추가하여 동일 날짜/생성시각 경계에서의 누락을 방지한다.
+ * 서버 반환 한도(예: PostgREST max_rows=500)가 요청 pageSize(1000)보다 작더라도
+ * 전체 데이터를 누락 없이 조회한다.
+ * - 실제 반환된 행 수(rows.length) 기준으로 range 시작 위치를 이동한다.
+ * - 빈 배열(rows.length === 0)을 받을 때까지 조회한다.
+ * - 동일 페이지 반복(신규 PK 0건) 및 최대 페이지 초과 시 무한 반복을 즉시 차단한다.
+ * - 서버가 exact count를 제공하는 경우 최종 조회 건수와 대조해 불일치 시 백업을 중단한다.
  */
 export const fetchBackupTableAllRows = async (
   supabase: BackupSupabaseReader,
   spec: Pick<BackupTableSpec, "table" | "orderColumn" | "ascending" | "primaryKey">,
   pageSize = 1000,
+  maxPages = 2000,
 ): Promise<Record<string, unknown>[]> => {
   const allRows: Record<string, unknown>[] = [];
   const seenIds = new Set<string>();
   let from = 0;
+  let pagesFetched = 0;
+  let expectedCount: number | null = null;
 
   while (true) {
+    if (pagesFetched >= maxPages) {
+      throw new Error(
+        `${spec.table} 전체자료 조회가 최대 페이지 한도(${maxPages}회)를 초과하여 무한 조회를 중단했습니다.`,
+      );
+    }
+
     const to = from + pageSize - 1;
+    const isFirstPage = pagesFetched === 0;
     let query = supabase
       .from(spec.table)
-      .select("*")
+      .select("*", isFirstPage ? { count: "exact" } : undefined)
       .order(spec.orderColumn, { ascending: spec.ascending });
 
     if (spec.orderColumn !== spec.primaryKey) {
       query = query.order(spec.primaryKey, { ascending: spec.ascending });
     }
 
-    const { data, error } = await query.range(from, to);
+    const response = await query.range(from, to);
+    const { data, error } = response;
+    const count = "count" in response ? (response as { count?: number | null }).count : null;
+
     if (error) {
       throw new Error(`${spec.table} 전체자료 조회 실패: ${error.message}`);
     }
 
+    if (isFirstPage && typeof count === "number" && Number.isFinite(count) && count >= 0) {
+      expectedCount = count;
+    }
+
+    pagesFetched += 1;
     const rows = (data || []) as Record<string, unknown>[];
+    if (rows.length === 0) break;
+
+    let addedInPage = 0;
     for (const row of rows) {
       const pkVal = row[spec.primaryKey];
-      const pkKey = pkVal !== undefined && pkVal !== null ? String(pkVal) : "";
+      const pkKey = pkVal !== undefined && pkVal !== null ? String(pkVal).trim() : "";
       if (pkKey) {
         if (seenIds.has(pkKey)) continue;
         seenIds.add(pkKey);
       }
       allRows.push(row);
+      addedInPage += 1;
     }
 
-    if (rows.length < pageSize) break;
-    from += pageSize;
+    // 서버가 range를 무시하고 동일 페이지를 반복 반환하는 경우 무한 반복 방지
+    if (addedInPage === 0) {
+      throw new Error(
+        `${spec.table} 조회 중 중복 페이지만 반복 반환되어 데이터 누락·무한 조회 방지를 위해 중단했습니다.`,
+      );
+    }
+
+    from += rows.length;
+
+    // 서버가 exact count를 알려줬고 정확히 도달했다면 불필요한 추가 요청 없이 종료하되,
+    // 초과된 경우는 조회 중 데이터 변동으로 간주하여 아래 건수 대조에서 차단한다.
+    if (expectedCount !== null && allRows.length >= expectedCount) {
+      break;
+    }
+  }
+
+  if (expectedCount !== null && allRows.length !== expectedCount) {
+    throw new Error(
+      `${spec.table} 전체 건수 불일치로 백업을 중단했습니다(서버 ${expectedCount}건 vs 조회 ${allRows.length}건). 잠시 후 다시 시도하세요.`,
+    );
   }
 
   return allRows;
@@ -138,7 +188,7 @@ export const fetchBackupTableAllRows = async (
 /**
  * React 메모리 상태 대신 DB에서 34개 업무 테이블 최신 전체 데이터를 직접 조회한다.
  * - activity_logs 300건 제한 없음
- * - 1개 테이블이라도 조회 실패 시 즉시 예외를 던져 불완전한 백업 생성을 방지한다.
+ * - 1개 테이블이라도 조회 실패 또는 건수 불일치 시 즉시 예외를 던져 불완전한 백업 생성을 방지한다.
  */
 export const fetchFullBackupSnapshot = async (
   supabase: BackupSupabaseReader,

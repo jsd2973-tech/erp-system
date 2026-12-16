@@ -1,3 +1,10 @@
+export const ALLOWED_ATTACHMENT_BUCKETS = new Set([
+  "receipts",
+  "purchase-photos",
+  "maintenance-photos",
+  "fuel-receipts",
+]);
+
 export type BackupAttachmentItem = {
   kind: "url" | "private-storage";
   key: string;
@@ -15,8 +22,25 @@ export type BackupAttachmentManifestEntry = {
   original_url: string;
   references: string[];
   size_bytes: number;
+  sha256?: string;
   status: "saved" | "failed";
   error?: string;
+};
+
+export type AttachmentRestoreItemResult = {
+  file_name: string;
+  bucket: string;
+  storage_path: string;
+  status: "restored" | "skipped_existing" | "failed";
+  size_bytes: number;
+  error?: string;
+};
+
+export type AttachmentRestoreSummary = {
+  restoredFiles: AttachmentRestoreItemResult[];
+  skippedExistingFiles: AttachmentRestoreItemResult[];
+  failedFiles: AttachmentRestoreItemResult[];
+  retryableKeys: string[];
 };
 
 export type StorageObjectInfo = {
@@ -32,6 +56,55 @@ export type SafeCleanupResult = {
   referenced: number;
   skippedUncertain: number;
   candidateBytes: number;
+};
+
+export const computeBlobSha256 = async (blob: Blob): Promise<string> => {
+  const buffer = await blob.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+};
+
+export const validateStorageRestorePath = (
+  bucket: string,
+  storagePath: string,
+): { valid: true; bucket: string; storagePath: string } | { valid: false; reason: string } => {
+  const cleanBucket = String(bucket || "").trim();
+  const cleanPath = String(storagePath || "").trim();
+
+  if (!ALLOWED_ATTACHMENT_BUCKETS.has(cleanBucket)) {
+    return { valid: false, reason: `허용되지 않은 스토리지 버킷입니다(${cleanBucket || "미지정"}).` };
+  }
+  if (!cleanPath || cleanPath.startsWith("/") || cleanPath.endsWith("/")) {
+    return { valid: false, reason: "스토리지 파일 경로 형식이 올바르지 않습니다." };
+  }
+  if (cleanPath.includes("\\") || cleanPath.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    return { valid: false, reason: `안전하지 않은 파일 경로가 감지되었습니다(${cleanPath}).` };
+  }
+  if (cleanPath === ".emptyFolderPlaceholder" || /[\u0000-\u001f]/.test(cleanPath)) {
+    return { valid: false, reason: "허용되지 않은 제어 문자 또는 플레이스홀더 경로입니다." };
+  }
+
+  return { valid: true, bucket: cleanBucket, storagePath: cleanPath };
+};
+
+export const inferAttachmentContentType = (filePath: string, blobType?: string): string => {
+  if (blobType && blobType !== "application/octet-stream") return blobType;
+  const lower = String(filePath || "").toLowerCase();
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".heic")) return "image/heic";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".mp3")) return "audio/mpeg";
+  if (lower.endsWith(".m4a")) return "audio/mp4";
+  if (lower.endsWith(".wav")) return "audio/wav";
+  if (lower.endsWith(".webm")) return "audio/webm";
+  if (lower.endsWith(".ogg")) return "audio/ogg";
+  if (lower.endsWith(".aac")) return "audio/aac";
+  return "application/octet-stream";
 };
 
 export const getStorageObjectKeyFromUrl = (url: string): string => {
@@ -64,11 +137,12 @@ const splitBucketAndPath = (objectKey: string): { bucket: string; path: string }
 };
 
 /**
- * 전체 DB 스냅샷(활성 테이블 + 과거 이력 + 휴지통 deleted_records + 유류 비공개 receipt_path)에서
- * 모든 첨부파일 참조를 수집한다.
+ * 전체 DB 스냅샷(활성 테이블 + 과거 이력 + 휴지통 deleted_records + 유류 비공개 receipt_path)과
+ * 선택적 작성 중 초안 URL(activeDraftUrls)에서 모든 첨부파일 참조를 수집한다.
  */
 export const collectAllAttachmentReferences = (
   snapshotData: Record<string, unknown>,
+  activeDraftUrls: string[] = [],
 ): Map<string, BackupAttachmentItem> => {
   const attachmentMap = new Map<string, BackupAttachmentItem>();
 
@@ -138,7 +212,6 @@ export const collectAllAttachmentReferences = (
     }
     if (value && typeof value === "object") {
       const record = value as Record<string, unknown>;
-      // 유류 영수증 비공개 스토리지 경로(fuel_records 및 휴지통 deleted_records 내부 포함)
       if (typeof record.receipt_path === "string" && record.receipt_path.trim()) {
         const receiptName = typeof record.receipt_name === "string" ? record.receipt_name : "";
         registerPrivateFuelReceipt(record.receipt_path, receiptName, `${path}.receipt_path`);
@@ -148,6 +221,12 @@ export const collectAllAttachmentReferences = (
   };
 
   visit(snapshotData, "data");
+  activeDraftUrls.forEach((url, index) => {
+    const text = String(url || "").trim();
+    if (/^https?:\/\//i.test(text) && text.includes("/storage/v1/object/")) {
+      registerUrl(text, `activeDrafts[${index}]`);
+    }
+  });
   return attachmentMap;
 };
 
@@ -176,7 +255,7 @@ export const sanitizeAttachmentFileName = (
 
 /**
  * 공개 URL 첨부와 비공개 스토리지(fuel-receipts) 첨부를 모두 다운로드하여 저장하고
- * 성공·실패 파일 목록과 실패 사유를 반환한다.
+ * SHA-256 해시·성공·실패 파일 목록과 실패 사유를 반환한다.
  */
 export const downloadBackupAttachments = async ({
   attachments,
@@ -216,6 +295,7 @@ export const downloadBackupAttachments = async ({
         ? await downloadPrivateBlob(attachment.bucket, attachment.path)
         : await fetchPublicBlob(attachment.url);
 
+      const sha256 = await computeBlobSha256(blob);
       await writeFile(fileName, blob);
       manifest.push({
         file_name: `attachments/${fileName}`,
@@ -224,6 +304,7 @@ export const downloadBackupAttachments = async ({
         original_url: attachment.url,
         references: attachment.references,
         size_bytes: blob.size,
+        sha256,
         status: "saved",
       });
     } catch (error) {
@@ -255,22 +336,217 @@ export const downloadBackupAttachments = async ({
 };
 
 /**
+ * 백업 폴더의 첨부파일_목록.json과 attachments/ 파일들을 기반으로 원본 스토리지 경로로 안전하게 복구한다.
+ * - 버킷 화이트리스트 및 경로 안전성 검사
+ * - 파일 크기 및 SHA-256 해시 무결성 검사(누락·손상 감지)
+ * - 기존 파일 존재 여부 사전 확인 + upsert: false로 기존 파일 무단 덮어쓰기 및 중복 업로드 방지
+ * - 실패 건만 재시도할 수 있도록 retryableKeys 지원
+ */
+export const restoreBackupAttachments = async ({
+  manifestFiles,
+  readLocalBlob,
+  checkRemoteExists,
+  uploadToStorage,
+  retryOnlyKeys,
+  onProgress,
+}: {
+  manifestFiles: BackupAttachmentManifestEntry[];
+  readLocalBlob: (manifestFileName: string) => Promise<Blob | null>;
+  checkRemoteExists: (bucket: string, storagePath: string) => Promise<boolean>;
+  uploadToStorage: (
+    bucket: string,
+    storagePath: string,
+    blob: Blob,
+    options: { upsert: false; contentType: string },
+  ) => Promise<{ error: { message: string; statusCode?: string | number } | null }>;
+  retryOnlyKeys?: Set<string>;
+  onProgress?: (current: number, total: number) => void;
+}): Promise<AttachmentRestoreSummary> => {
+  const targetEntries = manifestFiles.filter((entry) => {
+    if (entry.status !== "saved") return false;
+    if (!retryOnlyKeys) return true;
+    const key = `${entry.bucket}/${entry.storage_path}`;
+    return retryOnlyKeys.has(key) || retryOnlyKeys.has(entry.file_name);
+  });
+
+  const restoredFiles: AttachmentRestoreItemResult[] = [];
+  const skippedExistingFiles: AttachmentRestoreItemResult[] = [];
+  const failedFiles: AttachmentRestoreItemResult[] = [];
+  const processedTargetKeys = new Set<string>();
+
+  for (let index = 0; index < targetEntries.length; index += 1) {
+    const entry = targetEntries[index];
+    onProgress?.(index + 1, targetEntries.length);
+
+    let bucket = entry.bucket;
+    let storagePath = entry.storage_path;
+    if ((!bucket || !storagePath) && entry.original_url) {
+      const parsed = splitBucketAndPath(getStorageObjectKeyFromUrl(entry.original_url));
+      bucket = bucket || parsed.bucket;
+      storagePath = storagePath || parsed.path;
+    }
+
+    const pathCheck = validateStorageRestorePath(bucket, storagePath);
+    if (!pathCheck.valid) {
+      failedFiles.push({
+        file_name: entry.file_name,
+        bucket,
+        storage_path: storagePath,
+        status: "failed",
+        size_bytes: 0,
+        error: pathCheck.reason,
+      });
+      continue;
+    }
+
+    const targetKey = `${pathCheck.bucket}/${pathCheck.storagePath}`;
+    if (processedTargetKeys.has(targetKey)) {
+      skippedExistingFiles.push({
+        file_name: entry.file_name,
+        bucket: pathCheck.bucket,
+        storage_path: pathCheck.storagePath,
+        status: "skipped_existing",
+        size_bytes: entry.size_bytes,
+      });
+      continue;
+    }
+    processedTargetKeys.add(targetKey);
+
+    try {
+      const localBlob = await readLocalBlob(entry.file_name);
+      if (!localBlob) {
+        failedFiles.push({
+          file_name: entry.file_name,
+          bucket: pathCheck.bucket,
+          storage_path: pathCheck.storagePath,
+          status: "failed",
+          size_bytes: 0,
+          error: "백업 폴더에 첨부파일 원본이 누락되었습니다.",
+        });
+        continue;
+      }
+
+      if (entry.size_bytes > 0 && localBlob.size !== entry.size_bytes) {
+        failedFiles.push({
+          file_name: entry.file_name,
+          bucket: pathCheck.bucket,
+          storage_path: pathCheck.storagePath,
+          status: "failed",
+          size_bytes: localBlob.size,
+          error: `파일 크기 불일치로 손상이 의심됩니다(기록 ${entry.size_bytes}B vs 실제 ${localBlob.size}B).`,
+        });
+        continue;
+      }
+
+      if (entry.sha256) {
+        const actualHash = await computeBlobSha256(localBlob);
+        if (actualHash !== entry.sha256.toLowerCase()) {
+          failedFiles.push({
+            file_name: entry.file_name,
+            bucket: pathCheck.bucket,
+            storage_path: pathCheck.storagePath,
+            status: "failed",
+            size_bytes: localBlob.size,
+            error: "SHA-256 해시 불일치로 파일 손상이 감지되어 업로드를 차단했습니다.",
+          });
+          continue;
+        }
+      }
+
+      const alreadyExists = await checkRemoteExists(pathCheck.bucket, pathCheck.storagePath);
+      if (alreadyExists) {
+        skippedExistingFiles.push({
+          file_name: entry.file_name,
+          bucket: pathCheck.bucket,
+          storage_path: pathCheck.storagePath,
+          status: "skipped_existing",
+          size_bytes: localBlob.size,
+        });
+        continue;
+      }
+
+      const contentType = inferAttachmentContentType(pathCheck.storagePath, localBlob.type);
+      const { error } = await uploadToStorage(pathCheck.bucket, pathCheck.storagePath, localBlob, {
+        upsert: false,
+        contentType,
+      });
+
+      if (error) {
+        const msg = String(error.message || "");
+        if (/already exists|duplicate|409/i.test(msg) || String(error.statusCode || "") === "409") {
+          skippedExistingFiles.push({
+            file_name: entry.file_name,
+            bucket: pathCheck.bucket,
+            storage_path: pathCheck.storagePath,
+            status: "skipped_existing",
+            size_bytes: localBlob.size,
+          });
+        } else {
+          failedFiles.push({
+            file_name: entry.file_name,
+            bucket: pathCheck.bucket,
+            storage_path: pathCheck.storagePath,
+            status: "failed",
+            size_bytes: localBlob.size,
+            error: msg || "스토리지 업로드 실패",
+          });
+        }
+        continue;
+      }
+
+      restoredFiles.push({
+        file_name: entry.file_name,
+        bucket: pathCheck.bucket,
+        storage_path: pathCheck.storagePath,
+        status: "restored",
+        size_bytes: localBlob.size,
+      });
+    } catch (error) {
+      failedFiles.push({
+        file_name: entry.file_name,
+        bucket: pathCheck.bucket,
+        storage_path: pathCheck.storagePath,
+        status: "failed",
+        size_bytes: 0,
+        error: error instanceof Error ? error.message : String(error || "첨부파일 복구 오류"),
+      });
+    }
+  }
+
+  return {
+    restoredFiles,
+    skippedExistingFiles,
+    failedFiles,
+    retryableKeys: failedFiles.map((item) => `${item.bucket}/${item.storage_path}`),
+  };
+};
+
+/**
  * 미사용 첨부파일 정리 후보를 안전하게 판별한다.
- * - 최신 전체 DB 스냅샷(활성 + 과거 + 휴지통 deleted_records + 유류) 기준 참조 파일 100% 보호
- * - 생성시각 불명확/7일 이내/폴더·플레이스홀더/경로 불확실 파일은 절대 삭제 후보에 넣지 않음
+ * - snapshotComplete가 false(조회 실패·건수 불일치 등 불완전 상태)이면 즉시 예외를 던져 삭제를 차단한다.
+ * - 최신 전체 DB 스냅샷(활성 + 과거 + 휴지통 deleted_records + 유류) 및 작성 중 초안 URL 참조 파일 100% 보호
+ * - 생성시각 불명확/7일 이내/폴더·플레이스홀더/비공개 유류 버킷 파일은 절대 삭제 후보에 넣지 않음
  */
 export const computeSafeCleanupCandidates = ({
   storageObjects,
   snapshotData,
+  snapshotComplete = true,
+  activeDraftUrls = [],
   nowMs = Date.now(),
   minAgeDays = 7,
 }: {
   storageObjects: StorageObjectInfo[];
   snapshotData: Record<string, unknown>;
+  snapshotComplete?: boolean;
+  activeDraftUrls?: string[];
   nowMs?: number;
   minAgeDays?: number;
 }): SafeCleanupResult => {
-  const referenceMap = collectAllAttachmentReferences(snapshotData);
+  if (!snapshotComplete) {
+    throw new Error("전체 테이블 조회 또는 건수 검증이 완료되지 않아 미사용 첨부파일 정리를 차단했습니다.");
+  }
+
+  const referenceMap = collectAllAttachmentReferences(snapshotData, activeDraftUrls);
   const referencedKeys = new Set<string>();
   referenceMap.forEach((item) => {
     if (item.bucket && item.path) {
@@ -290,7 +566,7 @@ export const computeSafeCleanupCandidates = ({
   for (const obj of storageObjects) {
     const bucket = String(obj.bucket || "").trim();
     const path = String(obj.path || "").trim();
-    if (!bucket || !path || path === ".emptyFolderPlaceholder" || path.endsWith("/")) {
+    if (!bucket || !path || path === ".emptyFolderPlaceholder" || path.endsWith("/") || path.includes("..")) {
       skippedUncertain += 1;
       continue;
     }
@@ -329,4 +605,17 @@ export const computeSafeCleanupCandidates = ({
     skippedUncertain,
     candidateBytes: candidates.reduce((sum, item) => sum + item.size, 0),
   };
+};
+
+export const formatCleanupConfirmation = (
+  candidates: StorageObjectInfo[],
+  formatSize: (bytes: number) => string,
+): string => {
+  const totalBytes = candidates.reduce((sum, item) => sum + item.size, 0);
+  const previewLines = candidates
+    .slice(0, 10)
+    .map((item) => `- [${item.bucket}] ${item.path} (${formatSize(item.size)})`)
+    .join("\n");
+  const more = candidates.length > 10 ? `\n...외 ${candidates.length - 10}개` : "";
+  return `7일 이상 사용되지 않은 첨부파일 ${candidates.length}개(${formatSize(totalBytes)})를 완전히 삭제할까요? 이 작업은 되돌릴 수 없습니다.\n\n${previewLines}${more}`;
 };
