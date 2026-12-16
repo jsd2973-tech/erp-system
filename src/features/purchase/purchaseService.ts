@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { buildPurchaseReceiptUpdate, fromPurchase } from "./purchaseModel";
+import { buildPurchaseReceiptUpdate, fromPurchase, fromPurchaseEditableFields } from "./purchaseModel";
 import type { MaintenancePurchaseLink, Purchase, PurchasePaymentStatus, PurchaseReceiptStatus } from "./purchaseTypes";
 
 type PurchaseSupabaseClient = Pick<SupabaseClient, "from">;
@@ -68,6 +68,17 @@ export const createPurchaseService = (supabase: PurchaseSupabaseClient) => ({
 
   savePurchaseRecord: (purchase: Purchase) =>
     supabase.from("purchases").upsert(fromPurchase(purchase)),
+
+  createPurchaseRecord: (purchase: Purchase) =>
+    supabase.from("purchases").insert(fromPurchase(purchase)).select("*").single(),
+
+  updatePurchaseDetails: (purchase: Purchase) =>
+    supabase
+      .from("purchases")
+      .update(fromPurchaseEditableFields(purchase))
+      .eq("id", purchase.id)
+      .select("*")
+      .single(),
 
   updatePurchaseImages: (purchaseId: string, imageUrls: string[]) =>
     supabase

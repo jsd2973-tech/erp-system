@@ -81,6 +81,20 @@ export const fromPurchase = (purchase: Purchase) => ({
   image_urls: purchase.image_urls || (purchase.image_url ? [purchase.image_url] : []),
 });
 
+// 일반 구매 수정 시 지급상태·수취상태·세금계산서 상태 컬럼을 덮어쓰지 않도록 편집 가능 컬럼만 분리합니다.
+export const fromPurchaseEditableFields = (purchase: Purchase) => ({
+  date: purchase.date,
+  vendor: purchase.vendor,
+  warehouse: purchase.warehouse,
+  rows: purchase.rows,
+  supplytotal: purchase.supplyTotal,
+  vattotal: purchase.vatTotal,
+  total: purchase.total,
+  itemsummary: purchase.itemSummary,
+  image_url: (purchase.image_urls || [])[0] || purchase.image_url || "",
+  image_urls: purchase.image_urls || (purchase.image_url ? [purchase.image_url] : []),
+});
+
 export const isPurchasePaid = (purchase: Purchase) => purchase.paymentStatus === "paid";
 
 export const createEmptyPurchaseSearch = (): PurchaseSearch => ({

@@ -68,15 +68,28 @@ import {
   updateMaintenanceItem,
   validateMaintenancePurchaseLinkQuantity,
 } from "./features/maintenance/maintenanceModel";
-import { validateLinkedPurchaseRowsForEdit } from "./features/maintenance/maintenancePurchaseModel";
+import {
+  fromQuantityMilli,
+  toQuantityMilli,
+  validateLinkedPurchaseRowsForEdit,
+} from "./features/maintenance/maintenancePurchaseModel";
+import {
+  executeMaintenanceSave,
+  upsertMaintenanceInList,
+  type PendingSavedMaintenance,
+} from "./features/maintenance/maintenanceSave";
+import { completeMaintenanceSchedule } from "./features/maintenance/maintenanceSchedule";
 import { createMaintenanceService } from "./features/maintenance/maintenanceService";
 import { createMaintenancePurchaseLinkService } from "./features/maintenance/maintenancePurchaseLinkService";
 import { MaintenanceList, MaintenanceStats } from "./features/maintenance/MaintenanceScreens";
 import {
+  executePurchaseExcelImport,
+  planPurchaseExcelImport,
+} from "./features/purchase/purchaseExcelImport";
+import {
   buildPurchasePriceHistory,
   getPurchasePriceHistoryKey,
   getPurchaseEffectiveUnitPrice,
-  normalizePurchasePriceText,
   type PurchasePriceHistory,
 } from "./features/purchase/purchasePriceHistory";
 
@@ -1370,6 +1383,7 @@ export default function App() {
   const [maintReturnTab, setMaintReturnTab] = useState<"maint_list" | "maint_equipment">("maint_list");
   const [maintItems, setMaintItems] = useState<MaintItem[]>([emptyMaintItem()]);
   const [editingMaintId, setEditingMaintId] = useState("");
+  const [pendingSavedMaint, setPendingSavedMaint] = useState<PendingSavedMaintenance | null>(null);
   const [maintSaving, setMaintSaving] = useState(false);
   const [maintUploading, setMaintUploading] = useState(false);
   const [maintDraftReady, setMaintDraftReady] = useState(false);
@@ -1385,7 +1399,7 @@ export default function App() {
     purchases,
     maintenancePurchaseLinks,
     draftLinks: maintPurchaseLinksDraft,
-    editingMaintenanceId: editingMaintId,
+    editingMaintenanceId: editingMaintId || pendingSavedMaint?.id || "",
     maintenanceRows: maintItems,
     warehouse: maintForm.warehouse,
   });
@@ -2443,9 +2457,14 @@ export default function App() {
     const excelRows = await readExcelRows(file);
     if (!excelRows.length) return alert("엑셀에서 구매내역을 찾지 못했습니다.");
 
-    const existingPurchaseRes = await purchaseService.fetchPurchases(true);
+    const [existingPurchaseRes, existingLinksRes] = await Promise.all([
+      purchaseService.fetchPurchases(true),
+      purchaseService.fetchMaintenancePurchaseLinks(),
+    ]);
     if (existingPurchaseRes.error) return alert(`기존 구매내역 불러오기 실패: ${existingPurchaseRes.error.message}`);
-    const existingPurchases = ((existingPurchaseRes.data || []) as any[]).map(toPurchase);
+    if (existingLinksRes.error) return alert(`기존 정비연결 불러오기 실패: ${existingLinksRes.error.message}`);
+    const existingPurchases = (existingPurchaseRes.data || []).map(toPurchase);
+    const existingLinks = (existingLinksRes.data || []).map(toMaintenancePurchaseLink);
 
     const purchaseImportToken = (value: string) => {
       let hash = 2166136261;
@@ -2561,23 +2580,46 @@ export default function App() {
     const purchaseRows = Array.from(grouped.values());
     if (!purchaseRows.length) return alert("등록할 구매내역이 없습니다. 합계 행이나 빈 행만 있는지 확인하세요.");
 
-    if (newGroups.length) {
+    const importPlan = planPurchaseExcelImport({
+      incomingPurchases: purchaseRows,
+      existingPurchases,
+      maintenancePurchaseLinks: existingLinks,
+      createRowId: uid,
+    });
+
+    if (newGroups.length && (importPlan.toCreate.length || importPlan.toUpdate.length)) {
       const groupError = await upsertInChunks("warehouse_groups", newGroups);
       if (groupError) return alert(`창고 저장 실패: ${groupError.message}`);
     }
 
-    const purchaseError = await purchaseService.upsertPurchasesInChunks(purchaseRows);
-    if (purchaseError) return alert(`구매내역 업로드 실패: ${purchaseError.message}`);
-
-    await addActivityLog({
-      module: "구매",
-      action: "엑셀업로드",
-      target_title: `구매내역 ${purchaseRows.length}건`,
-      detail: `제외 ${skippedRows}행 · 새 창고 ${newGroups.length}건`,
+    const importResult = await executePurchaseExcelImport({
+      plan: importPlan,
+      skippedRows,
+      upsertNewPurchases: (rowsToCreate) => purchaseService.upsertPurchasesInChunks(rowsToCreate),
+      updateExistingPurchase: (purchaseToUpdate) => purchaseService.updatePurchaseDetails(purchaseToUpdate),
     });
 
-    await loadAll();
-    showToast(`구매내역 ${purchaseRows.length}건을 업로드했습니다. 합계·빈 행 ${skippedRows}행은 제외했습니다.`);
+    const issueSummaryLines = [
+      ...importResult.blocked.map((issue) => `- [반영 중단] ${issue.date} ${issue.vendor}: ${issue.reason}`),
+      ...importResult.errors.map((issue) => `- [저장 오류] ${issue.date} ${issue.vendor}: ${issue.reason}`),
+    ];
+
+    if (importResult.succeededCount > 0) {
+      await addActivityLog({
+        module: "구매",
+        action: "엑셀업로드",
+        target_title: `구매내역 ${importResult.succeededCount}건`,
+        detail: `신규 ${importResult.createdCount}건 · 수정 ${importResult.updatedCount}건 · 제외 ${skippedRows}행 · 중단 ${importResult.blocked.length}건 · 오류 ${importResult.errors.length}건 · 새 창고 ${newGroups.length}건`,
+      });
+      await loadAll();
+    }
+
+    const summaryHeader = `구매내역 엑셀 처리 결과: 반영 성공 ${importResult.succeededCount}건(신규 ${importResult.createdCount}, 수정 ${importResult.updatedCount}) · 제외(합계/빈 행) ${skippedRows}행 · 반영 중단 ${importResult.blocked.length}건 · 오류 ${importResult.errors.length}건`;
+    if (issueSummaryLines.length) {
+      alert(`${summaryHeader}\n\n${issueSummaryLines.slice(0, 10).join("\n")}${issueSummaryLines.length > 10 ? `\n...외 ${issueSummaryLines.length - 10}건` : ""}`);
+    } else {
+      showToast(`구매내역 ${importResult.succeededCount}건을 업로드했습니다. 합계·빈 행 ${skippedRows}행은 제외했습니다.`);
+    }
   };
 
   const hasPurchaseFormValue = () => !!(
@@ -2698,15 +2740,20 @@ export default function App() {
       if (linkedPurchaseEditViolation?.reason === "item-name-changed") {
         return alert("정비에 연결된 구매 품목의 품목명은 변경할 수 없습니다. 규격은 변경할 수 있습니다.");
       }
-      const { error } = await purchaseService.savePurchaseRecord(payload);
-      if (error) return alert(`구매 저장 실패: ${error.message}`);
-      setPurchases((prev) => (editingPurchaseId ? prev.map((p) => (p.id === editingPurchaseId ? payload : p)) : [payload, ...prev]));
+      const loadRevision = purchaseReceipt.getLoadRevision();
+      const saveResponse = editingPurchaseId
+        ? await purchaseService.updatePurchaseDetails(payload)
+        : await purchaseService.createPurchaseRecord(payload);
+      if (saveResponse.error) return alert(`구매 저장 실패: ${saveResponse.error.message}`);
+      const persistedPurchase = saveResponse.data ? toPurchase(saveResponse.data) : payload;
+      const syncedPurchase = purchaseReceipt.reconcileLoaded([persistedPurchase], loadRevision)[0] || persistedPurchase;
+      setPurchases((prev) => (editingPurchaseId ? prev.map((p) => (p.id === editingPurchaseId ? syncedPurchase : p)) : [syncedPurchase, ...prev]));
       await addActivityLog({
         module: "구매",
         action: editingPurchaseId ? "수정" : "등록",
-        target_id: payload.id,
-        target_title: `${payload.vendor || "-"} / ${getPurchaseItemSummary(payload)}`,
-        detail: `${payload.date || "-"} · ${payload.warehouse || "-"} · ${money(payload.total)}원`,
+        target_id: syncedPurchase.id,
+        target_title: `${syncedPurchase.vendor || "-"} / ${getPurchaseItemSummary(syncedPurchase)}`,
+        detail: `${syncedPurchase.date || "-"} · ${syncedPurchase.warehouse || "-"} · ${money(syncedPurchase.total)}원`,
       });
       if (linkingReceiptPhotoId) {
         await markReceiptPhotoProcessed(linkingReceiptPhotoId);
@@ -3135,40 +3182,31 @@ export default function App() {
   const updateMaintenanceScheduleStatus = async (item: MaintenanceSchedule, status: string) => {
     if (!canEditDeleteRecords) return alert("상태 변경은 관리자만 가능합니다.");
 
-    const { error } = await supabase
-      .from("maintenance_schedules")
-      .update({ status, updated_at: new Date().toISOString() })
-      .eq("id", item.id);
-    if (error) return alert(`정비일정 상태 변경 실패: ${error.message}`);
+    const result = await completeMaintenanceSchedule({
+      item,
+      status,
+      today: getTodayKey(),
+      userEmail,
+      updateScheduleStatus: (scheduleId, nextStatus) =>
+        supabase
+          .from("maintenance_schedules")
+          .update({ status: nextStatus, updated_at: new Date().toISOString() })
+          .eq("id", scheduleId),
+      insertMaintenanceIfAbsent: (maintenance) => maintenanceService.insertMaintenanceIfAbsent(maintenance),
+      fetchMaintenanceById: (maintenanceId) => maintenanceService.fetchMaintenanceById(maintenanceId),
+    });
 
-    setMaintenanceSchedules((prev) => prev.map((x) => (x.id === item.id ? { ...x, status } : x)));
+    if (result.statusUpdated) {
+      setMaintenanceSchedules((prev) => prev.map((x) => (x.id === item.id ? { ...x, status } : x)));
+    }
 
-    if (status !== "완료") return;
+    if (!result.ok) {
+      return alert(result.message);
+    }
 
-    const maintId = `schedule-maint-${item.id}`;
-    const exists = maints.some((m) => m.id === maintId);
-
-    if (!exists) {
-      const newMaint: Maint = {
-        id: maintId,
-        date: item.schedule_date || getTodayKey(),
-        warehouse: item.equipment_name || "",
-        manager: item.worker_name || userEmail || "",
-        title: item.work_detail || "정비일정 완료",
-        detail: item.memo || item.work_detail || "",
-        cost: 0,
-        items: [],
-        supplyTotal: 0,
-        vatTotal: 0,
-        total: 0,
-        image_urls: [],
-      };
-
-      const { error: maintError } = await supabase.from("maints").upsert(newMaint, { onConflict: "id" });
-      if (maintError) return alert(`정비조회 자동등록 실패: ${maintError.message}`);
-
-      setMaints((prev) => [newMaint, ...prev]);
-      showToast("정비일정을 완료 처리하고 정비조회에 자동 등록했습니다.");
+    if (result.maintenanceAction !== "none") {
+      setMaints((prev) => upsertMaintenanceInList(prev, result.maintenance));
+      showToast(result.toastMessage);
     }
   };
 
@@ -3807,17 +3845,20 @@ const purchasePriceHistoryMap = useMemo(
     const usedQty = numericValue(maintenancePurchaseLinkModal.usedQty);
     const maintenanceQty = numericValue(targetRow.qty);
     const editingIdentity = maintenancePurchaseLinkModal.editingLinkId;
+    const activeMaintId = editingMaintId || pendingSavedMaint?.id || "";
     const otherLinksForMaintenanceRow = maintPurchaseLinksDraft.filter((link) =>
       link.maintenance_row_id === targetRow.id && maintenancePurchaseLinkIdentity(link) !== editingIdentity
     );
-    const linkedQtyForRow = otherLinksForMaintenanceRow.reduce((sum, link) => sum + numericValue(link.used_qty), 0);
+    const linkedQtyForRow = fromQuantityMilli(
+      otherLinksForMaintenanceRow.reduce((sum, link) => sum + toQuantityMilli(link.used_qty), 0),
+    );
 
     const listedCandidate = maintenancePurchaseLinkCandidates.find((item) =>
       item.purchase.id === selectedPurchase.id &&
       String(item.row.id) === String(selectedPurchaseRow.id)
     );
     const committedForRemaining = maintenancePurchaseLinks.filter((link) =>
-      (!editingMaintId || link.maintenance_id !== editingMaintId) &&
+      (!activeMaintId || link.maintenance_id !== activeMaintId) &&
       link.purchase_id === selectedPurchase.id &&
       link.purchase_row_id === String(selectedPurchaseRow.id)
     );
@@ -3826,10 +3867,10 @@ const purchasePriceHistoryMap = useMemo(
       link.purchase_id === selectedPurchase.id &&
       link.purchase_row_id === String(selectedPurchaseRow.id)
     );
-    const consumedQty = [...committedForRemaining, ...draftForRemaining]
-      .reduce((sum, link) => sum + numericValue(link.used_qty), 0);
+    const consumedMilli = [...committedForRemaining, ...draftForRemaining]
+      .reduce((sum, link) => sum + toQuantityMilli(link.used_qty), 0);
     const remainingQty = listedCandidate?.remainingQty
-      ?? Math.max(0, numericValue(selectedPurchaseRow.qty) - consumedQty);
+      ?? fromQuantityMilli(Math.max(0, toQuantityMilli(selectedPurchaseRow.qty) - consumedMilli));
 
     const quantityValidation = validateMaintenancePurchaseLinkQuantity({
       usedQty,
@@ -3857,7 +3898,7 @@ const purchasePriceHistoryMap = useMemo(
 
     const nextLink: MaintenancePurchaseLink = {
       id: "",
-      maintenance_id: editingMaintId || "",
+      maintenance_id: activeMaintId,
       maintenance_row_id: targetRow.id,
       purchase_id: selectedPurchase.id,
       purchase_row_id: String(selectedPurchaseRow.id),
@@ -3948,7 +3989,8 @@ const purchasePriceHistoryMap = useMemo(
     (maintForm.image_urls || []).length ||
     maintItems.some((item) => item.item || item.spec || item.qty || item.price || item.supply || item.vat || item.total) ||
     maintPurchaseLinksDraft.length ||
-    editingMaintId
+    editingMaintId ||
+    pendingSavedMaint
   );
 
   const clearMaintForm = () => {
@@ -3957,6 +3999,7 @@ const purchasePriceHistoryMap = useMemo(
     setMaintPurchaseLinksDraft([]);
     closeMaintPurchaseLinkModal();
     setEditingMaintId("");
+    setPendingSavedMaint(null);
     setLinkingMaintenancePhotoId("");
     setMaintSaveError("");
     setMaintReturnTab("maint_list");
@@ -3977,6 +4020,13 @@ const purchasePriceHistoryMap = useMemo(
       if (Array.isArray(draft?.maintItems) && draft.maintItems.length) setMaintItems(draft.maintItems);
       if (Array.isArray(draft?.maintPurchaseLinks)) setMaintPurchaseLinksDraft(draft.maintPurchaseLinks.map(toMaintenancePurchaseLink));
       if (draft?.editingMaintId) setEditingMaintId(draft.editingMaintId);
+      if (draft?.pendingSavedMaint && typeof draft.pendingSavedMaint.id === "string" && draft.pendingSavedMaint.id) {
+        setPendingSavedMaint({
+          id: String(draft.pendingSavedMaint.id),
+          wasEditing: Boolean(draft.pendingSavedMaint.wasEditing),
+          activityLogged: Boolean(draft.pendingSavedMaint.activityLogged),
+        });
+      }
       if (draft?.maintReturnTab === "maint_equipment") setMaintReturnTab("maint_equipment");
     } catch {
       clearMaintDraft();
@@ -4003,6 +4053,7 @@ const purchasePriceHistoryMap = useMemo(
         maintItems,
         maintPurchaseLinks: maintPurchaseLinksDraft,
         editingMaintId,
+        pendingSavedMaint,
         maintReturnTab,
         saved_at: new Date().toISOString(),
       }));
@@ -4010,7 +4061,7 @@ const purchasePriceHistoryMap = useMemo(
       // ignore
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [maintForm, maintItems, maintPurchaseLinksDraft, editingMaintId, maintReturnTab, maintDraftReady]);
+  }, [maintForm, maintItems, maintPurchaseLinksDraft, editingMaintId, pendingSavedMaint, maintReturnTab, maintDraftReady]);
 
   const syncMaintenancePurchaseLinks = async (maintenanceId: string, nextLinks: MaintenancePurchaseLink[]) => {
     const previousLinks = maintenancePurchaseLinks.filter((link) => link.maintenance_id === maintenanceId);
@@ -4078,120 +4129,45 @@ const purchasePriceHistoryMap = useMemo(
     setMaintSaving(true);
 
     try {
-      const validItems = validMaintItems;
-      const validRowIds = new Set(validItems.map((row) => row.id));
-      const invalidLinks = maintPurchaseLinksDraft.filter((link) => !validRowIds.has(link.maintenance_row_id));
-      if (invalidLinks.length) {
-        const message = "구매품목이 연결된 정비 행은 먼저 연결을 해제한 후 삭제하거나 품목을 변경하세요.";
-        setMaintSaveError(message);
-        alert(message);
-        return;
-      }
-
-      const nextLinks = maintPurchaseLinksDraft.map((link) => ({
-        ...link,
-        maintenance_id: editingMaintId || "",
-        maintenance_date_snapshot: maintForm.date || getTodayKey(),
-        maintenance_equipment_snapshot: maintForm.warehouse || "",
-        maintenance_title_snapshot: maintForm.title || "",
-      }));
-      const changedLinkedItems = nextLinks.filter((link) => {
-        const maintenanceRow = validItems.find((row) => row.id === link.maintenance_row_id);
-        if (!maintenanceRow) return false;
-        return normalizePurchasePriceText(maintenanceRow.item)
-          !== normalizePurchasePriceText(link.item_name);
-      });
-      if (changedLinkedItems.length) {
-        const message = "구매품목이 연결된 정비 행의 품목명은 변경할 수 없습니다. 규격은 달라도 연결할 수 있습니다.";
-        setMaintSaveError(message);
-        alert(message);
-        return;
-      }
-      const rowUsage = new Map<string, number>();
-      nextLinks.forEach((link) => {
-        rowUsage.set(link.maintenance_row_id, (rowUsage.get(link.maintenance_row_id) || 0) + numericValue(link.used_qty));
-      });
-      for (const row of validItems) {
-        const linkedQty = rowUsage.get(row.id) || 0;
-        if (linkedQty > numericValue(row.qty)) {
-          const message = `${row.item || "정비 품목"}의 구매 연결수량(${linkedQty})이 정비 수량(${numericValue(row.qty)})을 초과합니다.`;
-          setMaintSaveError(message);
-          alert(message);
-          return;
-        }
-      }
-
-      const otherMaintenanceLinks = maintenancePurchaseLinks.filter((link) => link.maintenance_id !== (editingMaintId || "__new__"));
-      const purchaseUsage = new Map<string, number>();
-      [...otherMaintenanceLinks, ...nextLinks].forEach((link) => {
-        const key = `${link.purchase_id}\u001f${link.purchase_row_id}`;
-        purchaseUsage.set(key, (purchaseUsage.get(key) || 0) + numericValue(link.used_qty));
-      });
-      for (const [key, usedQty] of purchaseUsage.entries()) {
-        const [purchaseId, purchaseRowId] = key.split("\u001f");
-        const purchase = purchases.find((item) => item.id === purchaseId);
-        const purchaseRow = purchase?.rows.find((row) => String(row.id) === purchaseRowId);
-        if (!purchase || !purchaseRow) {
-          const message = "연결된 구매 품목을 찾지 못했습니다. 구매내역을 확인한 후 다시 저장하세요.";
-          setMaintSaveError(message);
-          alert(message);
-          return;
-        }
-        if (usedQty > numericValue(purchaseRow.qty)) {
-          const message = `${purchaseRow.item || "구매 품목"}의 정비 연결수량(${usedQty})이 구매수량(${numericValue(purchaseRow.qty)})을 초과합니다.`;
-          setMaintSaveError(message);
-          alert(message);
-          return;
-        }
-      }
-
-      const wasEditing = Boolean(editingMaintId);
-      const payload = {
-        id: editingMaintId || uid(),
-        ...maintForm,
-        ...maintenanceEquipmentFields(maintForm),
-        date: maintForm.date || getTodayKey(),
-        image_url: (maintForm.image_urls || [])[0] || "",
-        image_urls: maintForm.image_urls || [],
-        items: validItems,
+      const saveResult = await executeMaintenanceSave({
+        editingMaintId,
+        pendingSaved: pendingSavedMaint,
+        maintForm,
+        equipmentFields: maintenanceEquipmentFields(maintForm),
+        validItems: validMaintItems,
+        maintPurchaseLinksDraft,
+        maintenancePurchaseLinks,
+        purchases,
         supplyTotal: maintSupplyTotal,
         vatTotal: maintVatTotal,
         total: maintGrandTotal,
-        cost: Number(maintGrandTotal || maintForm.cost || 0),
-      };
-
-      const { error } = await maintenanceService.saveMaintenance(payload);
-      if (error) {
-        const message = `정비 저장 실패: ${error.message}`;
-        setMaintSaveError(message);
-        alert(message);
-        return;
-      }
-
-      setMaints((prev) => (editingMaintId ? prev.map((m) => (m.id === editingMaintId ? payload : m)) : [payload, ...prev]));
-
-      const linksSaved = await syncMaintenancePurchaseLinks(payload.id, nextLinks);
-      if (!linksSaved) {
-        const message = "정비는 저장되었지만 구매품목 연결 저장에 실패했습니다. 연결을 확인한 후 다시 저장하세요.";
-        setMaintSaveError(message);
-        return;
-      }
-
-      await addActivityLog({
-        module: "정비",
-        action: editingMaintId ? "수정" : "등록",
-        target_id: payload.id,
-        target_title: payload.title || "",
-        detail: `${payload.date || "-"} · ${payload.warehouse || "-"} · ${money(payload.cost)}원`,
+        today: getTodayKey(),
+        linkingMaintenancePhotoId,
+        createId: uid,
+        saveMaintenance: (payload) => maintenanceService.saveMaintenance(payload),
+        onMaintenanceSaved: (payload, savedPending) => {
+          setPendingSavedMaint(savedPending);
+          setMaints((prev) => upsertMaintenanceInList(prev, payload));
+        },
+        syncPurchaseLinks: (maintenanceId, nextLinks) => syncMaintenancePurchaseLinks(maintenanceId, nextLinks),
+        addActivityLog,
+        onActivityLogged: (loggedPending) => setPendingSavedMaint(loggedPending),
+        markMaintenancePhotoProcessed,
+        formatMoney: money,
       });
 
+      if (!saveResult.ok) {
+        setMaintSaveError(saveResult.message);
+        if (saveResult.alertUser) alert(saveResult.message);
+        return;
+      }
+
       if (linkingMaintenancePhotoId) {
-        await markMaintenancePhotoProcessed(linkingMaintenancePhotoId);
         setLinkingMaintenancePhotoId("");
       }
 
       clearMaintForm();
-      showToast(wasEditing ? "정비내역을 수정했습니다." : "정비내역을 저장했습니다.");
+      showToast(saveResult.wasEditing ? "정비내역을 수정했습니다." : "정비내역을 저장했습니다.");
       setMenuTab(canAccessTab(maintReturnTab) ? maintReturnTab : "maint_list");
     } catch (error: any) {
       const message = error?.message ? `정비 저장 중 오류: ${error.message}` : "정비 저장 중 알 수 없는 오류가 발생했습니다.";
@@ -4237,6 +4213,7 @@ const purchasePriceHistoryMap = useMemo(
     setMaintSaveError("");
     clearMaintDraft();
     setLinkingMaintenancePhotoId("");
+    setPendingSavedMaint(null);
     setEditingMaintId(m.id);
     setMaintForm({
       ...editData.form,
@@ -9208,6 +9185,10 @@ function HomeDashboard({
   currentRole?: UserRole;
   logout?: () => void;
 }) {
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState<{
+    dateKey: string;
+    schedules: MaintenanceSchedule[];
+  } | null>(null);
   const isHomeImageUrl = (url: string) => {
     const original = String(url || "");
     const target = original.toLowerCase().split("?")[0];
@@ -9466,11 +9447,6 @@ function HomeDashboard({
       tab: "maintenance_photos",
     },
   ];
-
-  const [selectedCalendarDate, setSelectedCalendarDate] = useState<{
-    dateKey: string;
-    schedules: MaintenanceSchedule[];
-  } | null>(null);
 
   return (
     <section className="modern-home-shell modern-home-shell-pro">
