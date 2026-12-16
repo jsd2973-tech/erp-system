@@ -374,12 +374,12 @@ test("F06. 첨부파일 원본 복구 미리보기·확인문구·기존파일 �
   assert.equal(uploadedOptions.some((o) => o.bucket === "fuel-receipts" && o.storagePath === "fuel/f1/private.jpg"), true);
 });
 
-test("F07. 검토용 원자적 복구 SQL 초안은 미구현 테이블의 조용한 성공을 예외(0A000)로 차단하고 반영 건수를 검증한다", () => {
+test("F07. 검토용 원자적 복구 SQL은 34개 허용 테이블·명시적 컬럼 검사·반영 건수 교차 검증을 강제한다", () => {
   const sqlPath = path.join(rootDir, "supabase/review/restore_erp_backup_atomic_review.sql");
   const sql = fs.readFileSync(sqlPath, "utf8");
 
-  assert.match(sql, /v_implemented_tables\s+constant\s+text\[\]/);
-  assert.match(sql, /not\s*\(v_key\s*=\s*any\(v_implemented_tables\)\)/);
-  assert.match(sql, /using\s+errcode\s*=\s*'0A000'/);
+  assert.match(sql, /erp_assert_allowed_row_keys/);
+  assert.match(sql, /overriding system value/i);
+  assert.match(sql, /allow_user_permissions_restore/);
   assert.match(sql, /restored row count mismatch for table/);
 });

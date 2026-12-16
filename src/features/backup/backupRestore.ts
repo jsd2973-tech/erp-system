@@ -44,6 +44,41 @@ const asPlainRecord = (value: unknown): Record<string, unknown> | null =>
 
 const normText = (value: unknown): string => String(value ?? "").trim().toLowerCase();
 
+export const ALLOWED_TRASH_SOURCE_TABLES = new Set<string>([
+  "vendors",
+  "warehouse_groups",
+  "warehouses",
+  "items",
+  "purchases",
+  "maints",
+  "card_uses",
+  "permit_renewals",
+  "vendor_accounts",
+  "receipt_photos",
+  "maintenance_photos",
+  "maintenance_schedules",
+  "update_notices",
+  "site_notices",
+  "fuel_records",
+  "dispatch_orders",
+]);
+
+/** numeric(14,3) 기준 소수점 3자리 초과 여부 검사 */
+export const hasExcessiveDecimalScale = (value: unknown): boolean => {
+  if (value === null || value === undefined || value === "") return false;
+  const raw = String(value).replace(/,/g, "").trim();
+  if (!raw) return false;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return true;
+  if (/e/i.test(raw)) {
+    return Math.abs(Math.round(num * 1000) - num * 1000) > 1e-6;
+  }
+  const dotIdx = raw.indexOf(".");
+  if (dotIdx < 0) return false;
+  const frac = raw.slice(dotIdx + 1).replace(/0+$/, "");
+  return frac.length > 3;
+};
+
 type UniqueKeyExtractor = {
   keyName: string;
   extract: (row: Record<string, unknown>) => string | null;
@@ -86,19 +121,27 @@ export const TABLE_UNIQUE_KEY_EXTRACTORS: Record<string, UniqueKeyExtractor[]> =
     },
   ],
   dispatch_vehicles: [
-    { keyName: "vehicle_number", extract: (r) => normText(r.vehicle_number) || null },
+    { keyName: "vehicle_number", extract: (r) => normText(r.vehicle_number).replace(/\s+/g, "") || null },
   ],
   dispatch_drivers: [
     { keyName: "auth_user_id", extract: (r) => normText(r.auth_user_id) || null },
+    {
+      keyName: "assigned_vehicle_id(active)",
+      extract: (r) => {
+        const active = r.active === undefined ? true : Boolean(r.active);
+        const vid = String(r.assigned_vehicle_id || "").trim();
+        return active && vid ? vid : null;
+      },
+    },
   ],
   dispatch_customers: [
-    { keyName: "normalized_name", extract: (r) => normText(r.normalized_name ?? r.name) || null },
+    { keyName: "normalized_name", extract: (r) => normText(r.normalized_name ?? r.name).replace(/\s+/g, " ") || null },
   ],
   dispatch_locations: [
-    { keyName: "normalized_name", extract: (r) => normText(r.normalized_name ?? r.name) || null },
+    { keyName: "normalized_name", extract: (r) => normText(r.normalized_name ?? r.name).replace(/\s+/g, " ") || null },
   ],
   dispatch_items: [
-    { keyName: "normalized_name", extract: (r) => normText(r.normalized_name ?? r.name) || null },
+    { keyName: "normalized_name", extract: (r) => normText(r.normalized_name ?? r.name).replace(/\s+/g, " ") || null },
   ],
   dispatch_order_vehicles: [
     {
@@ -331,7 +374,7 @@ export const validateAndPlanRestore = ({
       });
       if (hasUniqueError) return;
 
-      // purchases check 제약 사전 검사 (receipt_status = 'received' <-> received_date not null)
+      // purchases check 제약 사전 검사 (receipt_status = 'received' <-> received_date not null) + JSONB 행 ID·소수 3자리 검사
       if (spec.table === "purchases") {
         const receiptStatus = normalizePurchaseReceiptStatus(record.receipt_status ?? record.receiptStatus);
         const receivedDate = String(record.received_date ?? record.receivedDate ?? "").trim();
@@ -340,6 +383,87 @@ export const validateAndPlanRestore = ({
             table: spec.table,
             code: "check-constraint",
             message: `구매내역(${pk})은 수취완료 상태이지만 수취일(received_date)이 비어 있어 DB 제약조건에 위배됩니다.`,
+          });
+          return;
+        }
+        if (Array.isArray(record.rows)) {
+          const rowIds = new Set<string>();
+          for (const rawRow of record.rows) {
+            const r = asPlainRecord(rawRow);
+            const rid = String(r?.id || "").trim();
+            if (!rid) continue;
+            if (rowIds.has(rid)) {
+              errors.push({
+                table: spec.table,
+                code: "duplicate-id",
+                message: `구매내역(${pk}) 내부 품목 행 ID(${rid})가 중복되었습니다.`,
+              });
+              return;
+            }
+            rowIds.add(rid);
+            if (hasExcessiveDecimalScale(r?.qty)) {
+              errors.push({
+                table: spec.table,
+                code: "check-constraint",
+                message: `구매내역(${pk}) 품목 행(${rid})의 수량(${String(r?.qty)})이 소수점 3자리(numeric(14,3))를 초과했습니다.`,
+              });
+              return;
+            }
+          }
+        }
+      }
+
+      if (spec.table === "maints" && Array.isArray(record.items)) {
+        const itemIds = new Set<string>();
+        for (const rawItem of record.items) {
+          const item = asPlainRecord(rawItem);
+          const iid = String(item?.id || "").trim();
+          if (!iid) continue;
+          if (itemIds.has(iid)) {
+            errors.push({
+              table: spec.table,
+              code: "duplicate-id",
+              message: `정비내역(${pk}) 내부 품목 행 ID(${iid})가 중복되었습니다.`,
+            });
+            return;
+          }
+          itemIds.add(iid);
+          if (hasExcessiveDecimalScale(item?.qty)) {
+            errors.push({
+              table: spec.table,
+              code: "check-constraint",
+              message: `정비내역(${pk}) 품목 행(${iid})의 수량(${String(item?.qty)})이 소수점 3자리(numeric(14,3))를 초과했습니다.`,
+            });
+            return;
+          }
+        }
+      }
+
+      if (spec.table === "maintenance_purchase_links" && hasExcessiveDecimalScale(record.used_qty)) {
+        errors.push({
+          table: spec.table,
+          code: "check-constraint",
+          message: `구매-정비연결(${pk})의 사용수량(${String(record.used_qty)})이 소수점 3자리(numeric(14,3))를 초과했습니다.`,
+        });
+        return;
+      }
+
+      if (spec.table === "layout_hotspots" && !/^\d+$/.test(pk)) {
+        errors.push({
+          table: spec.table,
+          code: "check-constraint",
+          message: `도면좌표(layout_hotspots)의 ID(${pk})는 양의 정수(bigint IDENTITY)여야 합니다.`,
+        });
+        return;
+      }
+
+      if (spec.table === "deleted_records") {
+        const srcTable = String(record.source_table || "").trim();
+        if (srcTable && !ALLOWED_TRASH_SOURCE_TABLES.has(srcTable)) {
+          errors.push({
+            table: spec.table,
+            code: "check-constraint",
+            message: `휴지통(${pk})의 source_table(${srcTable})이 허용 목록에 없습니다.`,
           });
           return;
         }
@@ -372,6 +496,34 @@ export const validateAndPlanRestore = ({
         totalRows: validRows.length,
         insertCount: validRows.length - overwriteCount,
         overwriteCount,
+      });
+    }
+  }
+
+  // user_permissions 복원 시 관리자 잠금 방지 사전 검사
+  const incomingUserPerms = normalizedRowsByTable.get("user_permissions") || [];
+  if (incomingUserPerms.length > 0) {
+    warnings.push({
+      table: "user_permissions",
+      code: "permission",
+      message: "사용자권한(user_permissions) 복원은 별도 확인(allow_user_permissions_restore) 및 관리자 계정 유지 검증이 필요합니다.",
+    });
+    const mergedPermById = new Map<string, string>();
+    (existingRowsByTable.user_permissions || []).forEach((row) => {
+      const id = String(row.id || "").trim();
+      if (id) mergedPermById.set(id, normText(row.role));
+    });
+    incomingUserPerms.forEach((row) => {
+      const id = String(row.id || "").trim();
+      if (id) mergedPermById.set(id, normText(row.role));
+    });
+    const remainingAdmins = Array.from(mergedPermById.values()).filter((role) => role === "admin").length;
+    if (remainingAdmins === 0) {
+      errors.push({
+        table: "user_permissions",
+        code: "permission",
+        message: "사용자권한(user_permissions) 복원 후 관리자(admin) 계정이 0명이 되어 관리자 잠금이 발생합니다.",
+        resolution: "최소 1개 이상의 admin 권한 행이 유지되도록 백업을 확인한 뒤 복구하세요.",
       });
     }
   }

@@ -198,7 +198,7 @@ test("09. 신규 v2 백업 파일(도면·유류·배차 포함) 복구 호환�
   const v2 = parseBackupJson(JSON.stringify({
     backup_version: "taemyung-erp-v2",
     data: {
-      layout_hotspots: [{ id: "hs1", page: "crusher", device: "pc", name: "1차 크러셔" }],
+      layout_hotspots: [{ id: 1, page: "crusher", device: "pc", name: "1차 크러셔" }],
       fuel_master_options: [{ id: "fmo1", category: "vehicle", name: "81가1234" }],
       fuel_records: [{ id: "fr1", fuel_date: "2026-11-10", vehicle_number: "81가1234", source_fingerprint: "fp-1" }],
       dispatch_orders: [{ id: "ord1", dispatch_date: "2026-11-10" }],
