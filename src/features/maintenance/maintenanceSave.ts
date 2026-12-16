@@ -83,6 +83,63 @@ export type ExecuteMaintenanceSaveResult =
     pendingSaved: PendingSavedMaintenance | null;
   };
 
+export type MaintenanceEntryState = {
+  maintForm: MaintenanceForm;
+  maintItems: MaintItem[];
+  maintPurchaseLinksDraft: MaintenancePurchaseLink[];
+  editingMaintId: string;
+  pendingSavedMaint: PendingSavedMaintenance | null;
+  linkingMaintenancePhotoId: string;
+  maintSaveError: string;
+  maintReturnTab: "maint_list" | "maint_equipment";
+};
+
+export const prepareNewMaintenanceEntry = ({
+  hasUnsavedOrPending,
+  pendingSavedMaint,
+  confirmReplace,
+  confirmMessage,
+  nextForm,
+  nextItems,
+  linkingMaintenancePhotoId = "",
+  returnTab = "maint_list",
+}: {
+  hasUnsavedOrPending: boolean;
+  pendingSavedMaint: PendingSavedMaintenance | null;
+  confirmReplace: (message: string) => boolean;
+  confirmMessage?: string;
+  nextForm: MaintenanceForm;
+  nextItems: MaintItem[];
+  linkingMaintenancePhotoId?: string;
+  returnTab?: "maint_list" | "maint_equipment";
+}): { proceeded: false } | { proceeded: true; nextState: MaintenanceEntryState } => {
+  if (hasUnsavedOrPending) {
+    const message = pendingSavedMaint
+      ? "구매연결 재시도가 대기 중인 정비내역이 있습니다. 기존 작업을 취소하고 새 정비등록으로 전환할까요?"
+      : (confirmMessage || "작성 중인 정비등록 내용을 초기화하고 새 정비등록으로 전환할까요?");
+    if (!confirmReplace(message)) {
+      return { proceeded: false };
+    }
+  }
+
+  return {
+    proceeded: true,
+    nextState: {
+      maintForm: {
+        ...nextForm,
+        image_urls: [...(nextForm.image_urls || [])],
+      },
+      maintItems: nextItems,
+      maintPurchaseLinksDraft: [],
+      editingMaintId: "",
+      pendingSavedMaint: null,
+      linkingMaintenancePhotoId,
+      maintSaveError: "",
+      maintReturnTab: returnTab,
+    },
+  };
+};
+
 export const upsertMaintenanceInList = (list: Maint[], payload: Maint): Maint[] =>
   list.some((item) => item.id === payload.id)
     ? list.map((item) => (item.id === payload.id ? payload : item))

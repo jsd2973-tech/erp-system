@@ -83,7 +83,7 @@ const {
 const { createPurchaseService } = await import(purchaseServiceHref);
 const { validateMaintenancePurchaseLinkQuantity } = await import(maintModelHref);
 const { validateMaintenanceSaveLinks } = await import(maintPurchaseModelHref);
-const { executeMaintenanceSave, upsertMaintenanceInList } = await import(maintSaveHref);
+const { executeMaintenanceSave, prepareNewMaintenanceEntry, upsertMaintenanceInList } = await import(maintSaveHref);
 const { completeMaintenanceSchedule } = await import(maintScheduleHref);
 const { createMaintenanceService } = await import(maintServiceHref);
 const { planPurchaseExcelImport, executePurchaseExcelImport } = await import(purchaseImportHref);
@@ -1037,4 +1037,154 @@ test("보완3. 구매 엑셀 신규 등록 시 조회 이후 다른 사용자가
   assert.equal(protectedRow.received_date, "2026-11-11");
   assert.equal(protectedRow.tax_invoice_received, true);
   assert.equal(protectedRow.rows[0].id, "existing-linked-row-id");
+});
+
+test("보완4. 정비 연결 실패 후 다른 정비사진을 불러올 때 사용자 확인을 거쳐 이전 pendingSavedMaint·구매연결·첨부파일을 완전 분리하고 새 정비 ID로 저장한다", async () => {
+  let idCounter = 0;
+  const dbMaints = new Map();
+  let pendingSaved = null;
+  let linkShouldSucceed = false;
+
+  const purchases = [
+    makePurchase("purchase-1", [
+      { id: "prow-1", item: "베어링", spec: "6204", qty: 5, price: 10000, supply: 50000, vat: 5000, total: 55000 },
+    ]),
+  ];
+
+  // 1) 이전 정비 저장: 본문 성공, 구매연결 실패 → pendingSaved.id = "maint-seq-1"
+  const oldDraftLinks = [
+    makeLink({ id: "", maintenance_id: "", maintenance_row_id: "old-row-1", used_qty: 1 }),
+  ];
+  const failFirst = await executeMaintenanceSave({
+    editingMaintId: "",
+    pendingSaved,
+    maintForm: {
+      date: "2026-11-11",
+      warehouse: "1호기",
+      manager: "관리자",
+      title: "기존 정비",
+      detail: "기존 정비 상세",
+      cost: "11000",
+      image_urls: ["https://storage.example/receipts/old-photo.jpg"],
+    },
+    equipmentFields: {},
+    validItems: [
+      { id: "old-row-1", item: "베어링", spec: "6204", qty: 1, price: 10000, supply: 10000, vat: 1000, total: 11000 },
+    ],
+    maintPurchaseLinksDraft: oldDraftLinks,
+    maintenancePurchaseLinks: [],
+    purchases,
+    supplyTotal: 10000,
+    vatTotal: 1000,
+    total: 11000,
+    today: "2026-11-11",
+    linkingMaintenancePhotoId: "photo-old",
+    createId: () => `maint-seq-${++idCounter}`,
+    saveMaintenance: async (payload) => {
+      dbMaints.set(payload.id, payload);
+      return { error: null };
+    },
+    onMaintenanceSaved: (_payload, nextPending) => { pendingSaved = nextPending; },
+    syncPurchaseLinks: async () => linkShouldSucceed,
+    addActivityLog: async () => {},
+    onActivityLogged: (logged) => { pendingSaved = logged; },
+    markMaintenancePhotoProcessed: async () => true,
+    formatMoney: (value) => String(value),
+  });
+  assert.equal(failFirst.ok, false);
+  assert.equal(pendingSaved?.id, "maint-seq-1");
+
+  // 2) 사용자가 다른 정비사진 반영 클릭 후 '취소' 선택 → 기존 재시도 상태 유지
+  const confirmMessages = [];
+  const cancelledTransition = prepareNewMaintenanceEntry({
+    hasUnsavedOrPending: true,
+    pendingSavedMaint: pendingSaved,
+    confirmReplace: (message) => {
+      confirmMessages.push(message);
+      return false;
+    },
+    nextForm: {
+      date: "2026-11-12",
+      warehouse: "2호기",
+      manager: "관리자",
+      title: "긴급 정비",
+      detail: "새 정비사진 메모",
+      cost: "",
+      image_urls: ["https://storage.example/receipts/new-photo.jpg"],
+    },
+    nextItems: [{ id: "empty-row", item: "", spec: "", qty: "", price: "", supply: 0, vat: 0, total: 0 }],
+    linkingMaintenancePhotoId: "photo-new",
+  });
+  assert.equal(cancelledTransition.proceeded, false);
+  assert.match(confirmMessages[0], /재시도가 대기 중인 정비내역/);
+
+  // 3) 사용자가 '확인' 선택 → pendingSavedMaint·maintPurchaseLinksDraft·기존 첨부파일 모두 초기화
+  const confirmedTransition = prepareNewMaintenanceEntry({
+    hasUnsavedOrPending: true,
+    pendingSavedMaint: pendingSaved,
+    confirmReplace: () => true,
+    nextForm: {
+      date: "2026-11-12",
+      warehouse: "2호기",
+      manager: "관리자",
+      title: "긴급 정비",
+      detail: "새 정비사진 메모",
+      cost: "",
+      image_urls: ["https://storage.example/receipts/new-photo.jpg"],
+    },
+    nextItems: [{ id: "new-empty-row", item: "", spec: "", qty: "", price: "", supply: 0, vat: 0, total: 0 }],
+    linkingMaintenancePhotoId: "photo-new",
+  });
+  assert.equal(confirmedTransition.proceeded, true);
+  assert.equal(confirmedTransition.nextState.pendingSavedMaint, null);
+  assert.deepEqual(confirmedTransition.nextState.maintPurchaseLinksDraft, []);
+  assert.equal(confirmedTransition.nextState.editingMaintId, "");
+  assert.equal(confirmedTransition.nextState.linkingMaintenancePhotoId, "photo-new");
+  assert.deepEqual(confirmedTransition.nextState.maintForm.image_urls, [
+    "https://storage.example/receipts/new-photo.jpg",
+  ]);
+
+  // 4) 전환된 새 정비사진 등록을 저장하면 이전 ID(maint-seq-1)를 덮어쓰지 않고 새 ID(maint-seq-2)로 생성된다
+  linkShouldSucceed = true;
+  const savedNew = await executeMaintenanceSave({
+    editingMaintId: confirmedTransition.nextState.editingMaintId,
+    pendingSaved: confirmedTransition.nextState.pendingSavedMaint,
+    maintForm: confirmedTransition.nextState.maintForm,
+    equipmentFields: {},
+    validItems: [],
+    maintPurchaseLinksDraft: confirmedTransition.nextState.maintPurchaseLinksDraft,
+    maintenancePurchaseLinks: [],
+    purchases,
+    supplyTotal: 0,
+    vatTotal: 0,
+    total: 0,
+    today: "2026-11-12",
+    linkingMaintenancePhotoId: confirmedTransition.nextState.linkingMaintenancePhotoId,
+    createId: () => `maint-seq-${++idCounter}`,
+    saveMaintenance: async (payload) => {
+      dbMaints.set(payload.id, payload);
+      return { error: null };
+    },
+    onMaintenanceSaved: () => {},
+    syncPurchaseLinks: async () => true,
+    addActivityLog: async () => {},
+    onActivityLogged: () => {},
+    markMaintenancePhotoProcessed: async () => true,
+    formatMoney: (value) => String(value),
+  });
+
+  assert.equal(savedNew.ok, true);
+  assert.equal(savedNew.payload.id, "maint-seq-2");
+  assert.equal(dbMaints.size, 2);
+  assert.equal(dbMaints.get("maint-seq-1").title, "기존 정비");
+  assert.deepEqual(dbMaints.get("maint-seq-1").image_urls, ["https://storage.example/receipts/old-photo.jpg"]);
+  assert.equal(dbMaints.get("maint-seq-2").title, "긴급 정비");
+  assert.deepEqual(dbMaints.get("maint-seq-2").image_urls, ["https://storage.example/receipts/new-photo.jpg"]);
+
+  // 5) App.tsx의 applyMaintenancePhotoToMaint와 registerEquipmentMaintenance 모두 prepareNewMaintenanceEntry + clearMaintForm을 사용하는지 검증
+  const appSource = await readFile(appSourcePath, "utf8");
+  const photoFnMatch = appSource.match(/const applyMaintenancePhotoToMaint = [\s\S]*?^  \};/m);
+  const equipFnMatch = appSource.match(/const registerEquipmentMaintenance = [\s\S]*?^  \};/m);
+  assert.ok(photoFnMatch && photoFnMatch[0].includes("prepareNewMaintenanceEntry") && photoFnMatch[0].includes("clearMaintForm()"));
+  assert.ok(equipFnMatch && equipFnMatch[0].includes("prepareNewMaintenanceEntry") && equipFnMatch[0].includes("clearMaintForm()"));
 });

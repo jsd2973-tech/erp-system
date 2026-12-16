@@ -75,6 +75,7 @@ import {
 } from "./features/maintenance/maintenancePurchaseModel";
 import {
   executeMaintenanceSave,
+  prepareNewMaintenanceEntry,
   upsertMaintenanceInList,
   type PendingSavedMaintenance,
 } from "./features/maintenance/maintenanceSave";
@@ -3260,19 +3261,37 @@ export default function App() {
 
   const applyMaintenancePhotoToMaint = (item: MaintenancePhoto) => {
     if (!isAdmin) return alert("관리자만 정비등록에 반영할 수 있습니다.");
+    if (maintSavingRef.current) return;
 
-    setMaintForm({
-      date: item.maint_date || getTodayKey(),
-      warehouse: item.equipment_name || "",
-      manager: userEmail || "",
-      title: item.is_urgent ? "긴급 정비" : "정비",
-      detail: item.memo || "",
-      cost: "",
-      image_urls: item.image_urls || [],
+    const transition = prepareNewMaintenanceEntry({
+      hasUnsavedOrPending: hasMaintFormValue(),
+      pendingSavedMaint,
+      confirmReplace: (message) => window.confirm(message),
+      confirmMessage: "작성 중인 정비등록 내용을 초기화하고 선택한 정비사진을 반영할까요?",
+      nextForm: {
+        date: item.maint_date || getTodayKey(),
+        warehouse: item.equipment_name || "",
+        manager: userEmail || "",
+        title: item.is_urgent ? "긴급 정비" : "정비",
+        detail: item.memo || "",
+        cost: "",
+        image_urls: item.image_urls || [],
+      },
+      nextItems: [emptyMaintItem()],
+      linkingMaintenancePhotoId: item.id,
+      returnTab: "maint_list",
     });
-    setMaintItems([emptyMaintItem()]);
-    setEditingMaintId("");
-    setLinkingMaintenancePhotoId(item.id);
+    if (!transition.proceeded) return;
+
+    clearMaintForm();
+    setMaintForm(transition.nextState.maintForm);
+    setMaintItems(transition.nextState.maintItems);
+    setMaintPurchaseLinksDraft(transition.nextState.maintPurchaseLinksDraft);
+    setEditingMaintId(transition.nextState.editingMaintId);
+    setPendingSavedMaint(transition.nextState.pendingSavedMaint);
+    setLinkingMaintenancePhotoId(transition.nextState.linkingMaintenancePhotoId);
+    setMaintSaveError(transition.nextState.maintSaveError);
+    setMaintReturnTab(transition.nextState.maintReturnTab);
 
     setMenuTab("maint_new");
     showToast("정비사진을 정비등록에 반영했습니다. 나머지 항목을 입력해 주세요.", "info");
@@ -3954,6 +3973,12 @@ const purchasePriceHistoryMap = useMemo(
   );
 
   const applyMaintTemplate = (record: Maint) => {
+    if (
+      maintPurchaseLinksDraft.length > 0
+      && !window.confirm("기존 구매품목 연결이 초기화되고 선택한 정비 템플릿이 적용됩니다. 계속할까요?")
+    ) {
+      return;
+    }
     const next = buildMaintenanceTemplateData(record, uid);
     setMaintForm((prev) => ({
       ...prev,
@@ -3966,6 +3991,8 @@ const purchasePriceHistoryMap = useMemo(
       image_urls: prev.image_urls || [],
     }));
     setMaintItems(next.items);
+    setMaintPurchaseLinksDraft([]);
+    closeMaintPurchaseLinkModal();
     setMaintTemplateOpen(false);
     setMaintTemplateSearch("");
   };
@@ -4215,6 +4242,7 @@ const purchasePriceHistoryMap = useMemo(
 
     setMenuTab("maint_new");
     setMaintSaveError("");
+    closeMaintPurchaseLinkModal();
     clearMaintDraft();
     setLinkingMaintenancePhotoId("");
     setPendingSavedMaint(null);
@@ -4229,15 +4257,38 @@ const purchasePriceHistoryMap = useMemo(
 
   const registerEquipmentMaintenance = (item: EquipmentItem) => {
     if (!canCreateRecords || !canAccessTab("maint_new") || maintSavingRef.current) return;
-    if (hasMaintFormValue() && !window.confirm("작성 중인 정비등록 내용을 초기화하고 이 설비의 정비를 등록할까요?")) return;
-    clearMaintForm();
     const warehouse = warehouses.find(row => row.id === item.warehouse_id);
-    setMaintForm({
-      date: getTodayKey(), warehouse: warehouse ? `${warehouse.group} / ${warehouse.name}` : "", manager: "",
-      title: `${item.name} 정비`, detail: "", cost: "", image_urls: [],
-      equipment_item_id: item.id, equipment_work_type: "repair", equipment_vendor: "", equipment_cycle_included: false,
+    const transition = prepareNewMaintenanceEntry({
+      hasUnsavedOrPending: hasMaintFormValue(),
+      pendingSavedMaint,
+      confirmReplace: (message) => window.confirm(message),
+      confirmMessage: "작성 중인 정비등록 내용을 초기화하고 이 설비의 정비를 등록할까요?",
+      nextForm: {
+        date: getTodayKey(),
+        warehouse: warehouse ? `${warehouse.group} / ${warehouse.name}` : "",
+        manager: "",
+        title: `${item.name} 정비`,
+        detail: "",
+        cost: "",
+        image_urls: [],
+        equipment_item_id: item.id,
+        equipment_work_type: "repair",
+        equipment_vendor: "",
+        equipment_cycle_included: false,
+      },
+      nextItems: [emptyMaintItem()],
+      returnTab: "maint_equipment",
     });
-    setMaintReturnTab("maint_equipment");
+    if (!transition.proceeded) return;
+    clearMaintForm();
+    setMaintForm(transition.nextState.maintForm);
+    setMaintItems(transition.nextState.maintItems);
+    setMaintPurchaseLinksDraft(transition.nextState.maintPurchaseLinksDraft);
+    setEditingMaintId(transition.nextState.editingMaintId);
+    setPendingSavedMaint(transition.nextState.pendingSavedMaint);
+    setLinkingMaintenancePhotoId(transition.nextState.linkingMaintenancePhotoId);
+    setMaintSaveError(transition.nextState.maintSaveError);
+    setMaintReturnTab(transition.nextState.maintReturnTab);
     setMenuTab("maint_new");
   };
 
