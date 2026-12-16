@@ -6,12 +6,42 @@ export type PendingSavedMaintenance = {
   id: string;
   wasEditing: boolean;
   activityLogged: boolean;
+  savedPayloadSignature?: string;
 };
 
 export type MaintenanceSavePayload = Maint & {
   image_url: string;
   image_urls: string[];
 };
+
+export const buildMaintenancePayloadSignature = (payload: MaintenanceSavePayload): string => JSON.stringify({
+  id: payload.id,
+  date: payload.date || "",
+  warehouse: payload.warehouse || "",
+  manager: payload.manager || "",
+  title: payload.title || "",
+  detail: payload.detail || "",
+  cost: Number(payload.cost || 0),
+  supplyTotal: Number(payload.supplyTotal || 0),
+  vatTotal: Number(payload.vatTotal || 0),
+  total: Number(payload.total || 0),
+  image_url: payload.image_url || "",
+  image_urls: payload.image_urls || [],
+  equipment_item_id: payload.equipment_item_id || null,
+  equipment_work_type: payload.equipment_work_type || null,
+  equipment_vendor: payload.equipment_vendor || "",
+  equipment_cycle_included: payload.equipment_cycle_included === true,
+  items: (payload.items || []).map((row) => ({
+    id: row.id,
+    item: row.item || "",
+    spec: row.spec || "",
+    qty: row.qty ?? "",
+    price: row.price ?? "",
+    supply: Number(row.supply || 0),
+    vat: Number(row.vat || 0),
+    total: Number(row.total || 0),
+  })),
+});
 
 export type ExecuteMaintenanceSaveParams = {
   editingMaintId: string;
@@ -44,7 +74,7 @@ export type ExecuteMaintenanceSaveParams = {
 };
 
 export type ExecuteMaintenanceSaveResult =
-  | { ok: true; payload: MaintenanceSavePayload; wasEditing: boolean }
+  | { ok: true; payload: MaintenanceSavePayload; wasEditing: boolean; skippedMaintenanceWrite: boolean }
   | {
     ok: false;
     stage: "validation" | "maintenance" | "links";
@@ -125,23 +155,39 @@ export const executeMaintenanceSave = async ({
     cost: Number(total || maintForm.cost || 0),
   };
 
-  const { error } = await saveMaintenance(payload);
-  if (error) {
-    return {
-      ok: false,
-      stage: "maintenance",
-      message: `정비 저장 실패: ${error.message}`,
-      alertUser: true,
-      pendingSaved,
-    };
-  }
+  const payloadSignature = buildMaintenancePayloadSignature(payload);
+  // 본문 저장 이후 연결만 실패했고 입력값·첨부파일이 변경되지 않았다면
+  // 본문 재저장을 생략해 다른 사용자의 수정사항 덮어쓰기를 방지한다.
+  const canSkipMaintenanceWrite = Boolean(
+    pendingSaved
+    && pendingSaved.id === targetId
+    && pendingSaved.savedPayloadSignature
+    && pendingSaved.savedPayloadSignature === payloadSignature,
+  );
 
-  const savedPending: PendingSavedMaintenance = {
-    id: targetId,
-    wasEditing,
-    activityLogged: Boolean(pendingSaved?.activityLogged),
-  };
-  onMaintenanceSaved(payload, savedPending);
+  let savedPending: PendingSavedMaintenance;
+  if (canSkipMaintenanceWrite && pendingSaved) {
+    savedPending = pendingSaved;
+  } else {
+    const { error } = await saveMaintenance(payload);
+    if (error) {
+      return {
+        ok: false,
+        stage: "maintenance",
+        message: `정비 저장 실패: ${error.message}`,
+        alertUser: true,
+        pendingSaved,
+      };
+    }
+
+    savedPending = {
+      id: targetId,
+      wasEditing,
+      activityLogged: Boolean(pendingSaved?.activityLogged),
+      savedPayloadSignature: payloadSignature,
+    };
+    onMaintenanceSaved(payload, savedPending);
+  }
 
   const linksSaved = await syncPurchaseLinks(payload.id, nextLinks);
   if (!linksSaved) {
@@ -170,5 +216,5 @@ export const executeMaintenanceSave = async ({
     await markMaintenancePhotoProcessed(linkingMaintenancePhotoId);
   }
 
-  return { ok: true, payload, wasEditing };
+  return { ok: true, payload, wasEditing, skippedMaintenanceWrite: canSkipMaintenanceWrite };
 };

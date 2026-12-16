@@ -66,6 +66,14 @@ export const createPurchaseService = (supabase: PurchaseSupabaseClient) => ({
     return null;
   },
 
+  // 신규 대량등록 시 조회 이후 타 사용자가 먼저 등록한 구매 건을 덮어쓰지 않도록
+  // ON CONFLICT (id) DO NOTHING RETURNING id로 실제 신규 삽입된 행만 반환합니다.
+  insertNewPurchasesChunkIfAbsent: (purchases: Purchase[]) =>
+    supabase
+      .from("purchases")
+      .upsert(purchases.map(fromPurchase), { onConflict: "id", ignoreDuplicates: true })
+      .select("id"),
+
   savePurchaseRecord: (purchase: Purchase) =>
     supabase.from("purchases").upsert(fromPurchase(purchase)),
 

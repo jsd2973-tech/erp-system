@@ -2595,13 +2595,14 @@ export default function App() {
     const importResult = await executePurchaseExcelImport({
       plan: importPlan,
       skippedRows,
-      upsertNewPurchases: (rowsToCreate) => purchaseService.upsertPurchasesInChunks(rowsToCreate),
+      insertNewPurchasesChunk: (rowsToCreate) => purchaseService.insertNewPurchasesChunkIfAbsent(rowsToCreate),
       updateExistingPurchase: (purchaseToUpdate) => purchaseService.updatePurchaseDetails(purchaseToUpdate),
     });
 
     const issueSummaryLines = [
+      ...importResult.conflicts.map((issue) => `- [동시등록 충돌 보호] ${issue.date} ${issue.vendor}: ${issue.reason}`),
       ...importResult.blocked.map((issue) => `- [반영 중단] ${issue.date} ${issue.vendor}: ${issue.reason}`),
-      ...importResult.errors.map((issue) => `- [저장 오류] ${issue.date} ${issue.vendor}: ${issue.reason}`),
+      ...importResult.errors.map((issue) => `- [저장 실패] ${issue.date} ${issue.vendor}: ${issue.reason}`),
     ];
 
     if (importResult.succeededCount > 0) {
@@ -2609,13 +2610,13 @@ export default function App() {
         module: "구매",
         action: "엑셀업로드",
         target_title: `구매내역 ${importResult.succeededCount}건`,
-        detail: `신규 ${importResult.createdCount}건 · 수정 ${importResult.updatedCount}건 · 제외 ${skippedRows}행 · 중단 ${importResult.blocked.length}건 · 오류 ${importResult.errors.length}건 · 새 창고 ${newGroups.length}건`,
+        detail: `신규 ${importResult.createdCount}건 · 수정 ${importResult.updatedCount}건 · 제외 ${skippedRows}행 · 충돌 ${importResult.conflicts.length}건 · 중단 ${importResult.blocked.length}건 · 실패 ${importResult.failedCount}건 · 미처리 ${importResult.unprocessedCount}건 · 새 창고 ${newGroups.length}건`,
       });
       await loadAll();
     }
 
-    const summaryHeader = `구매내역 엑셀 처리 결과: 반영 성공 ${importResult.succeededCount}건(신규 ${importResult.createdCount}, 수정 ${importResult.updatedCount}) · 제외(합계/빈 행) ${skippedRows}행 · 반영 중단 ${importResult.blocked.length}건 · 오류 ${importResult.errors.length}건`;
-    if (issueSummaryLines.length) {
+    const summaryHeader = `구매내역 엑셀 처리 결과: 성공 ${importResult.succeededCount}건(신규 ${importResult.createdCount}, 수정 ${importResult.updatedCount}) · 제외(합계/빈 행) ${skippedRows}행 · 동시충돌 ${importResult.conflicts.length}건 · 반영 중단 ${importResult.blocked.length}건 · 실패 ${importResult.failedCount}건 · 미처리 ${importResult.unprocessedCount}건`;
+    if (issueSummaryLines.length || importResult.unprocessedCount > 0) {
       alert(`${summaryHeader}\n\n${issueSummaryLines.slice(0, 10).join("\n")}${issueSummaryLines.length > 10 ? `\n...외 ${issueSummaryLines.length - 10}건` : ""}`);
     } else {
       showToast(`구매내역 ${importResult.succeededCount}건을 업로드했습니다. 합계·빈 행 ${skippedRows}행은 제외했습니다.`);
@@ -4025,6 +4026,9 @@ const purchasePriceHistoryMap = useMemo(
           id: String(draft.pendingSavedMaint.id),
           wasEditing: Boolean(draft.pendingSavedMaint.wasEditing),
           activityLogged: Boolean(draft.pendingSavedMaint.activityLogged),
+          savedPayloadSignature: typeof draft.pendingSavedMaint.savedPayloadSignature === "string"
+            ? draft.pendingSavedMaint.savedPayloadSignature
+            : undefined,
         });
       }
       if (draft?.maintReturnTab === "maint_equipment") setMaintReturnTab("maint_equipment");

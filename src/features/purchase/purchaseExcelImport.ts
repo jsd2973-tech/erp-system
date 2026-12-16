@@ -21,7 +21,10 @@ export type PurchaseExcelImportExecutionResult = {
   updatedCount: number;
   succeededCount: number;
   skippedRows: number;
+  failedCount: number;
+  unprocessedCount: number;
   blocked: PurchaseExcelImportIssue[];
+  conflicts: PurchaseExcelImportIssue[];
   errors: PurchaseExcelImportIssue[];
 };
 
@@ -235,29 +238,56 @@ export const planPurchaseExcelImport = ({
 export const executePurchaseExcelImport = async ({
   plan,
   skippedRows,
-  upsertNewPurchases,
+  chunkSize = 500,
+  insertNewPurchasesChunk,
   updateExistingPurchase,
 }: {
   plan: PurchaseExcelImportPlan;
   skippedRows: number;
-  upsertNewPurchases: (purchases: Purchase[]) => PromiseLike<{ message: string } | null>;
+  chunkSize?: number;
+  insertNewPurchasesChunk: (
+    purchases: Purchase[],
+  ) => PromiseLike<{ data: Array<{ id: string }> | null; error: { message: string } | null }>;
   updateExistingPurchase: (purchase: Purchase) => PromiseLike<{ error: { message: string } | null }>;
 }): Promise<PurchaseExcelImportExecutionResult> => {
   let createdCount = 0;
   let updatedCount = 0;
+  let failedCount = 0;
+  let unprocessedCount = 0;
+  const conflicts: PurchaseExcelImportIssue[] = [];
   const errors: PurchaseExcelImportIssue[] = [];
 
-  if (plan.toCreate.length) {
-    const createError = await upsertNewPurchases(plan.toCreate);
-    if (createError) {
+  // 신규 등록은 500건 단위 ON CONFLICT (id) DO NOTHING RETURNING id로 실행하여
+  // (1) 조회 이후 타 사용자가 먼저 등록한 구매 건(상태·정비연결 포함)을 덮어쓰지 않고 보호하며
+  // (2) 일부 묶음이 실패해도 이미 성공한 건수와 실패·미처리 건수를 정확하게 구분 집계한다.
+  for (let index = 0; index < plan.toCreate.length; index += chunkSize) {
+    const chunk = plan.toCreate.slice(index, index + chunkSize);
+    const { data, error } = await insertNewPurchasesChunk(chunk);
+
+    if (error) {
+      failedCount += chunk.length;
       errors.push({
-        purchaseId: "batch-create",
-        date: "",
-        vendor: `신규 ${plan.toCreate.length}건`,
-        reason: createError.message,
+        purchaseId: `batch-create-${index}`,
+        date: chunk[0]?.date || "",
+        vendor: `신규 ${index + 1}~${index + chunk.length}번째(${chunk.length}건)`,
+        reason: error.message,
       });
-    } else {
-      createdCount = plan.toCreate.length;
+      unprocessedCount += plan.toCreate.length - (index + chunk.length);
+      break;
+    }
+
+    const insertedIds = new Set((data || []).map((row) => String(row.id)));
+    for (const purchase of chunk) {
+      if (insertedIds.has(purchase.id)) {
+        createdCount += 1;
+      } else {
+        conflicts.push({
+          purchaseId: purchase.id,
+          date: purchase.date || "",
+          vendor: purchase.vendor || "",
+          reason: "조회 이후 다른 사용자가 먼저 등록한 구매 건과 충돌하여 기존 상태·정비연결 보호를 위해 덮어쓰지 않았습니다.",
+        });
+      }
     }
   }
 
@@ -266,6 +296,7 @@ export const executePurchaseExcelImport = async ({
   for (const purchase of plan.toUpdate) {
     const { error } = await updateExistingPurchase(purchase);
     if (error) {
+      failedCount += 1;
       errors.push({
         purchaseId: purchase.id,
         date: purchase.date || "",
@@ -282,7 +313,10 @@ export const executePurchaseExcelImport = async ({
     updatedCount,
     succeededCount: createdCount + updatedCount,
     skippedRows,
+    failedCount,
+    unprocessedCount,
     blocked: plan.blocked,
+    conflicts,
     errors,
   };
 };

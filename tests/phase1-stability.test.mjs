@@ -253,10 +253,10 @@ test("1·2·11. 신규 정비 저장 후 구매연결 실패 시 동일 ID·입�
 
   assert.equal(secondResult.ok, true);
   assert.equal(secondResult.wasEditing, false);
+  assert.equal(secondResult.skippedMaintenanceWrite, true); // 입력값 미변경 시 본문 재저장 생략
   assert.equal(idCounter, 1); // 새 ID 발급 없음
-  assert.equal(savedPayloads.length, 2);
+  assert.equal(savedPayloads.length, 1); // 1차 저장 후 재시도에서는 본문 재저장 없음
   assert.equal(savedPayloads[0].id, "maint-generated-1");
-  assert.equal(savedPayloads[1].id, "maint-generated-1");
   assert.equal(maintsList.length, 1); // 중복 행 없음
   assert.equal(activityLogs.length, 1); // 작업로그 1회만 기록
   assert.equal(activityLogs[0].action, "등록");
@@ -585,7 +585,7 @@ test("10·11. 구매 엑셀 재업로드 시 기존 연결 purchase_row_id와 �
   const execResult = await executePurchaseExcelImport({
     plan: repeatPlan,
     skippedRows: 2,
-    upsertNewPurchases: async () => null,
+    insertNewPurchasesChunk: async (chunk) => ({ data: chunk.map((p) => ({ id: p.id })), error: null }),
     updateExistingPurchase: async (p) => {
       updatedViaDetails.push(p);
       return { error: null };
@@ -692,4 +692,349 @@ test("12. HomeDashboard는 역할 분기(field/office/admin) 조기 반환 이�
       `${hook.callee} Hook이 조기 return 이전에 호출되어야 합니다.`,
     );
   }
+});
+
+test("보완1. 정비 연결 실패 후 입력값 미변경 시 본문 재저장 없이 연결만 재시도하고, 입력값 변경 시 동일 ID로 변경사항을 반영한다", async () => {
+  let idCounter = 0;
+  let pendingSaved = null;
+  let linkAttempt = 0;
+  const dbMaints = new Map();
+  const savedPayloads = [];
+  const activityLogs = [];
+
+  const purchases = [
+    makePurchase("purchase-1", [
+      { id: "prow-1", item: "베어링", spec: "6204", qty: 5, price: 10000, supply: 50000, vat: 5000, total: 55000 },
+    ]),
+  ];
+  const baseForm = {
+    date: "2026-11-11",
+    warehouse: "파쇄라인 / 1호기",
+    manager: "현장기사",
+    title: "롤러 정비",
+    detail: "초기 내용",
+    cost: "22000",
+    image_urls: ["https://storage.example/receipts/photo-a.jpg"],
+  };
+  const validItems = [
+    { id: "mrow-1", item: "베어링", spec: "6204", qty: 2, price: 10000, supply: 20000, vat: 2000, total: 22000 },
+  ];
+  const draftLinks = [
+    makeLink({ id: "", maintenance_id: "", maintenance_row_id: "mrow-1", used_qty: 2 }),
+  ];
+
+  // 1차 시도: 본문 저장 성공, 연결 실패
+  const attempt1 = await executeMaintenanceSave({
+    editingMaintId: "",
+    pendingSaved,
+    maintForm: baseForm,
+    equipmentFields: {},
+    validItems,
+    maintPurchaseLinksDraft: draftLinks,
+    maintenancePurchaseLinks: [],
+    purchases,
+    supplyTotal: 20000,
+    vatTotal: 2000,
+    total: 22000,
+    today: "2026-11-11",
+    linkingMaintenancePhotoId: "",
+    createId: () => `maint-retry-${++idCounter}`,
+    saveMaintenance: async (payload) => {
+      savedPayloads.push(payload);
+      dbMaints.set(payload.id, payload);
+      return { error: null };
+    },
+    onMaintenanceSaved: (_payload, nextPending) => { pendingSaved = nextPending; },
+    syncPurchaseLinks: async () => {
+      linkAttempt += 1;
+      return linkAttempt === 2;
+    },
+    addActivityLog: async (entry) => { activityLogs.push(entry); },
+    onActivityLogged: (loggedPending) => { pendingSaved = loggedPending; },
+    markMaintenancePhotoProcessed: async () => true,
+    formatMoney: (value) => String(value),
+  });
+
+  assert.equal(attempt1.ok, false);
+  assert.equal(savedPayloads.length, 1);
+
+  // 그사이 다른 사용자가 DB의 정비 본문 detail을 수정함
+  const concurrentUserEdit = { ...dbMaints.get("maint-retry-1"), detail: "관리자가 보완한 상세내용" };
+  dbMaints.set("maint-retry-1", concurrentUserEdit);
+
+  // 2차 시도(입력값 미변경): 본문 재저장 생략 → 다른 사용자의 수정사항이 덮어쓰이지 않음
+  const attempt2 = await executeMaintenanceSave({
+    editingMaintId: "",
+    pendingSaved,
+    maintForm: baseForm,
+    equipmentFields: {},
+    validItems,
+    maintPurchaseLinksDraft: draftLinks,
+    maintenancePurchaseLinks: [],
+    purchases,
+    supplyTotal: 20000,
+    vatTotal: 2000,
+    total: 22000,
+    today: "2026-11-11",
+    linkingMaintenancePhotoId: "",
+    createId: () => `maint-retry-${++idCounter}`,
+    saveMaintenance: async (payload) => {
+      savedPayloads.push(payload);
+      dbMaints.set(payload.id, payload);
+      return { error: null };
+    },
+    onMaintenanceSaved: (_payload, nextPending) => { pendingSaved = nextPending; },
+    syncPurchaseLinks: async () => {
+      linkAttempt += 1;
+      return linkAttempt === 2;
+    },
+    addActivityLog: async (entry) => { activityLogs.push(entry); },
+    onActivityLogged: (loggedPending) => { pendingSaved = loggedPending; },
+    markMaintenancePhotoProcessed: async () => true,
+    formatMoney: (value) => String(value),
+  });
+
+  assert.equal(attempt2.ok, true);
+  assert.equal(attempt2.skippedMaintenanceWrite, true);
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(dbMaints.get("maint-retry-1").detail, "관리자가 보완한 상세내용");
+
+  // 별도 시나리오: 연결 실패 후 사용자가 입력값·첨부파일을 수정하고 재시도하면 동일 ID로 본문 변경사항을 반영한다
+  let pendingEdited = null;
+  let editedLinkAttempt = 0;
+  const editedSaves = [];
+  const editedLogs = [];
+
+  const failFirst = await executeMaintenanceSave({
+    editingMaintId: "",
+    pendingSaved: pendingEdited,
+    maintForm: baseForm,
+    equipmentFields: {},
+    validItems,
+    maintPurchaseLinksDraft: draftLinks,
+    maintenancePurchaseLinks: [],
+    purchases,
+    supplyTotal: 20000,
+    vatTotal: 2000,
+    total: 22000,
+    today: "2026-11-11",
+    linkingMaintenancePhotoId: "",
+    createId: () => `maint-edited-${++idCounter}`,
+    saveMaintenance: async (payload) => { editedSaves.push(payload); return { error: null }; },
+    onMaintenanceSaved: (_payload, nextPending) => { pendingEdited = nextPending; },
+    syncPurchaseLinks: async () => (++editedLinkAttempt >= 2),
+    addActivityLog: async (entry) => { editedLogs.push(entry); },
+    onActivityLogged: (loggedPending) => { pendingEdited = loggedPending; },
+    markMaintenancePhotoProcessed: async () => true,
+    formatMoney: (value) => String(value),
+  });
+  assert.equal(failFirst.ok, false);
+
+  const modifiedForm = {
+    ...baseForm,
+    detail: "사용자가 보완한 상세내용",
+    image_urls: [...baseForm.image_urls, "https://storage.example/receipts/photo-b.jpg"],
+  };
+  const retryAfterEdit = await executeMaintenanceSave({
+    editingMaintId: "",
+    pendingSaved: pendingEdited,
+    maintForm: modifiedForm,
+    equipmentFields: {},
+    validItems,
+    maintPurchaseLinksDraft: draftLinks,
+    maintenancePurchaseLinks: [],
+    purchases,
+    supplyTotal: 20000,
+    vatTotal: 2000,
+    total: 22000,
+    today: "2026-11-11",
+    linkingMaintenancePhotoId: "",
+    createId: () => `maint-edited-${++idCounter}`,
+    saveMaintenance: async (payload) => { editedSaves.push(payload); return { error: null }; },
+    onMaintenanceSaved: (_payload, nextPending) => { pendingEdited = nextPending; },
+    syncPurchaseLinks: async () => (++editedLinkAttempt >= 2),
+    addActivityLog: async (entry) => { editedLogs.push(entry); },
+    onActivityLogged: (loggedPending) => { pendingEdited = loggedPending; },
+    markMaintenancePhotoProcessed: async () => true,
+    formatMoney: (value) => String(value),
+  });
+
+  assert.equal(retryAfterEdit.ok, true);
+  assert.equal(retryAfterEdit.skippedMaintenanceWrite, false);
+  assert.equal(editedSaves.length, 2);
+  assert.equal(editedSaves[0].id, editedSaves[1].id);
+  assert.equal(editedSaves[1].detail, "사용자가 보완한 상세내용");
+  assert.deepEqual(editedSaves[1].image_urls, [
+    "https://storage.example/receipts/photo-a.jpg",
+    "https://storage.example/receipts/photo-b.jpg",
+  ]);
+  assert.equal(editedLogs.length, 1);
+  assert.equal(editedLogs[0].action, "등록");
+});
+
+test("보완2. 구매 엑셀 500건 단위 대량등록 중 일부 묶음 실패 시 성공·실패·제외·미처리 건수를 정확히 집계하고 재업로드 시 중복 등록을 방지한다", async () => {
+  const allIncoming = Array.from({ length: 1200 }, (_, i) =>
+    makePurchase(`purchase-bulk-${i + 1}`, [
+      { id: `r-${i + 1}`, item: `품목-${i + 1}`, spec: "규격", qty: 1, price: 1000, supply: 1000, vat: 100, total: 1100 },
+    ]),
+  );
+
+  const dbPurchases = new Map();
+  let chunkCallCount = 0;
+
+  const firstPlan = planPurchaseExcelImport({
+    incomingPurchases: allIncoming,
+    existingPurchases: [],
+    maintenancePurchaseLinks: [],
+    createRowId: () => "gen",
+  });
+  assert.equal(firstPlan.toCreate.length, 1200);
+
+  // 1차 업로드: 1묶음(500건) 성공, 2묶음(500건) 실패 → 3묶음(200건) 미처리
+  const firstRun = await executePurchaseExcelImport({
+    plan: firstPlan,
+    skippedRows: 3,
+    chunkSize: 500,
+    insertNewPurchasesChunk: async (chunk) => {
+      chunkCallCount += 1;
+      if (chunkCallCount === 2) {
+        return { data: null, error: { message: "statement timeout" } };
+      }
+      const inserted = [];
+      for (const p of chunk) {
+        if (!dbPurchases.has(p.id)) {
+          dbPurchases.set(p.id, p);
+          inserted.push({ id: p.id });
+        }
+      }
+      return { data: inserted, error: null };
+    },
+    updateExistingPurchase: async () => ({ error: null }),
+  });
+
+  assert.equal(firstRun.createdCount, 500);
+  assert.equal(firstRun.succeededCount, 500);
+  assert.equal(firstRun.failedCount, 500);
+  assert.equal(firstRun.unprocessedCount, 200);
+  assert.equal(firstRun.skippedRows, 3);
+  assert.equal(firstRun.errors.length, 1);
+  assert.equal(dbPurchases.size, 500);
+
+  // 2차 동일 엑셀 재업로드: 이미 DB에 저장된 500건은 기존 수정 경로, 나머지 700건만 신규 등록 → 총 1200건(중복 0)
+  const retryPlan = planPurchaseExcelImport({
+    incomingPurchases: allIncoming,
+    existingPurchases: Array.from(dbPurchases.values()),
+    maintenancePurchaseLinks: [],
+    createRowId: () => "gen",
+  });
+  assert.equal(retryPlan.toUpdate.length, 500);
+  assert.equal(retryPlan.toCreate.length, 700);
+
+  const retryRun = await executePurchaseExcelImport({
+    plan: retryPlan,
+    skippedRows: 3,
+    chunkSize: 500,
+    insertNewPurchasesChunk: async (chunk) => {
+      const inserted = [];
+      for (const p of chunk) {
+        if (!dbPurchases.has(p.id)) {
+          dbPurchases.set(p.id, p);
+          inserted.push({ id: p.id });
+        }
+      }
+      return { data: inserted, error: null };
+    },
+    updateExistingPurchase: async () => ({ error: null }),
+  });
+
+  assert.equal(retryRun.createdCount, 700);
+  assert.equal(retryRun.updatedCount, 500);
+  assert.equal(retryRun.succeededCount, 1200);
+  assert.equal(retryRun.failedCount, 0);
+  assert.equal(retryRun.unprocessedCount, 0);
+  assert.equal(dbPurchases.size, 1200);
+});
+
+test("보완3. 구매 엑셀 신규 등록 시 조회 이후 다른 사용자가 먼저 등록한 구매 건은 덮어쓰지 않고 기존 상태·정비연결을 보호하며 충돌로 구분 안내한다", async () => {
+  // 조회 시점에는 없었으나, 저장 직전 다른 사용자가 먼저 등록하고 지급·수취·세금계산서·정비연결까지 완료한 구매 건
+  const concurrentlyCreatedRow = {
+    id: "purchase-race-1",
+    date: "2026-11-10",
+    vendor: "태명부품",
+    warehouse: "1호기",
+    rows: [{ id: "existing-linked-row-id", item: "베어링", spec: "6204", qty: 5, price: 10000, supply: 50000, vat: 5000, total: 55000 }],
+    supplytotal: 50000,
+    vattotal: 5000,
+    total: 55000,
+    itemsummary: "베어링",
+    payment_status: "paid",
+    paid_date: "2026-11-11",
+    receipt_status: "received",
+    received_date: "2026-11-11",
+    tax_invoice_received: true,
+    image_url: "",
+    image_urls: [],
+  };
+
+  const dbTable = new Map([[concurrentlyCreatedRow.id, concurrentlyCreatedRow]]);
+  const capturedUpsertOptions = [];
+  const purchaseService = createPurchaseService({
+    from(table) {
+      assert.equal(table, "purchases");
+      return {
+        upsert(rows, options) {
+          capturedUpsertOptions.push(options);
+          return {
+            select(columns) {
+              assert.equal(columns, "id");
+              const inserted = [];
+              for (const row of rows) {
+                if (options?.ignoreDuplicates && dbTable.has(row.id)) continue;
+                dbTable.set(row.id, row);
+                inserted.push({ id: row.id });
+              }
+              return Promise.resolve({ data: inserted, error: null });
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const plan = planPurchaseExcelImport({
+    incomingPurchases: [
+      makePurchase("purchase-race-1", [
+        { id: "new-temp-row-id", item: "베어링", spec: "6204", qty: 5, price: 10000, supply: 50000, vat: 5000, total: 55000 },
+      ]),
+      makePurchase("purchase-truly-new-2", [
+        { id: "new-row-2", item: "벨트", spec: "B-60", qty: 2, price: 20000, supply: 40000, vat: 4000, total: 44000 },
+      ]),
+    ],
+    existingPurchases: [], // 조회 시점에는 두 건 모두 존재하지 않았음
+    maintenancePurchaseLinks: [],
+    createRowId: () => "gen",
+  });
+
+  const result = await executePurchaseExcelImport({
+    plan,
+    skippedRows: 0,
+    insertNewPurchasesChunk: (chunk) => purchaseService.insertNewPurchasesChunkIfAbsent(chunk),
+    updateExistingPurchase: async () => ({ error: null }),
+  });
+
+  assert.deepEqual(capturedUpsertOptions[0], { onConflict: "id", ignoreDuplicates: true });
+  assert.equal(result.createdCount, 1); // 진짜 신규 1건만 등록
+  assert.equal(result.conflicts.length, 1); // 동시 충돌 1건 별도 구분
+  assert.equal(result.conflicts[0].purchaseId, "purchase-race-1");
+  assert.match(result.conflicts[0].reason, /충돌/);
+  assert.equal(result.failedCount, 0);
+
+  // 먼저 등록된 구매 건의 지급·수취·세금계산서 상태 및 기존 정비연결용 purchase_row_id가 100% 보존됨
+  const protectedRow = dbTable.get("purchase-race-1");
+  assert.equal(protectedRow.payment_status, "paid");
+  assert.equal(protectedRow.paid_date, "2026-11-11");
+  assert.equal(protectedRow.receipt_status, "received");
+  assert.equal(protectedRow.received_date, "2026-11-11");
+  assert.equal(protectedRow.tax_invoice_received, true);
+  assert.equal(protectedRow.rows[0].id, "existing-linked-row-id");
 });
