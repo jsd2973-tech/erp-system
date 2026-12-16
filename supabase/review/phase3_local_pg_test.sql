@@ -392,3 +392,209 @@ begin
   end if;
   raise notice 'PASS T05: deferred capture_order suppressed on do-34 (0) & fired on normal do-live (%)', v_push_cnt;
 end $$;
+
+-- ============================================================================
+-- T06. 삭제된 구매·정비 재생성 방지 + p_request_id 멱등 재시도 및 상이 내용 차단
+-- ============================================================================
+do $$
+declare
+  v_res1 jsonb;
+  v_res2 jsonb;
+  v_cnt integer;
+begin
+  perform pg_temp.set_user('22222222-2222-2222-2222-222222222222', 'office@tm.co.kr');
+
+  -- 1) 삭제되었거나 존재하지 않는 ID에 수정 요청(p_is_new=false) → 재생성 차단(40001)
+  begin
+    perform public.save_purchase_safe(
+      jsonb_build_object('id', 'p-deleted-ghost', 'date', '2026-12-16', 'vendor', '유령', 'rows', '[]'::jsonb),
+      1, false
+    );
+    raise exception 'T06 deleted purchase edit should not resurrect';
+  exception when serialization_failure then null;
+  end;
+  select count(*) into v_cnt from public.purchases where id = 'p-deleted-ghost';
+  if v_cnt <> 0 then raise exception 'T06 deleted purchase was resurrected!'; end if;
+
+  begin
+    perform public.save_maintenance_with_links(
+      jsonb_build_object('id', 'm-deleted-ghost', 'date', '2026-12-16', 'title', '유령정비', 'items', '[]'::jsonb),
+      '[]'::jsonb, 1, false
+    );
+    raise exception 'T06 deleted maint edit should not resurrect';
+  exception when serialization_failure then null;
+  end;
+  select count(*) into v_cnt from public.maints where id = 'm-deleted-ghost';
+  if v_cnt <> 0 then raise exception 'T06 deleted maint was resurrected!'; end if;
+
+  -- 2) p_request_id 기반 신규 저장 후 응답 유실 재전송 → 중복 생성 없이 동일 결과(idempotent_replay=true) 반환
+  v_res1 := public.save_purchase_safe(
+    jsonb_build_object('id', 'p-idem-1', 'date', '2026-12-16', 'vendor', '멱등업체', 'rows', jsonb_build_array(jsonb_build_object('id', 'pr-i1', 'qty', 5))),
+    null, true, 'req-purchase-001'
+  );
+  v_res2 := public.save_purchase_safe(
+    jsonb_build_object('id', 'p-idem-1', 'date', '2026-12-16', 'vendor', '멱등업체', 'rows', jsonb_build_array(jsonb_build_object('id', 'pr-i1', 'qty', 5))),
+    null, true, 'req-purchase-001'
+  );
+  if (v_res2 ->> 'idempotent_replay')::boolean is not true then
+    raise exception 'T06 expected idempotent_replay=true on retry';
+  end if;
+  select count(*) into v_cnt from public.purchases where id = 'p-idem-1';
+  if v_cnt <> 1 then raise exception 'T06 duplicate purchase created on idempotent retry'; end if;
+
+  -- 3) 동일 p_request_id에 다른 내용 전달 시 차단(23505)
+  begin
+    perform public.save_purchase_safe(
+      jsonb_build_object('id', 'p-idem-1', 'date', '2026-12-16', 'vendor', '변조업체', 'rows', jsonb_build_array(jsonb_build_object('id', 'pr-i1', 'qty', 9))),
+      null, true, 'req-purchase-001'
+    );
+    raise exception 'T06 different payload with same request_id should fail';
+  exception when unique_violation then null;
+  end;
+
+  -- 4) 정비 신규 저장 멱등 재시도 및 상이 내용 차단
+  v_res1 := public.save_maintenance_with_links(
+    jsonb_build_object('id', 'm-idem-1', 'date', '2026-12-16', 'title', '멱등정비', 'items', jsonb_build_array(jsonb_build_object('id', 'mr-i1', 'qty', 2))),
+    jsonb_build_array(jsonb_build_object('maintenance_row_id', 'mr-i1', 'purchase_id', 'p-idem-1', 'purchase_row_id', 'pr-i1', 'used_qty', 2)),
+    null, true, 'req-maint-001'
+  );
+  v_res2 := public.save_maintenance_with_links(
+    jsonb_build_object('id', 'm-idem-1', 'date', '2026-12-16', 'title', '멱등정비', 'items', jsonb_build_array(jsonb_build_object('id', 'mr-i1', 'qty', 2))),
+    jsonb_build_array(jsonb_build_object('maintenance_row_id', 'mr-i1', 'purchase_id', 'p-idem-1', 'purchase_row_id', 'pr-i1', 'used_qty', 2)),
+    null, true, 'req-maint-001'
+  );
+  if (v_res2 ->> 'idempotent_replay')::boolean is not true then
+    raise exception 'T06 expected maint idempotent_replay=true';
+  end if;
+
+  begin
+    perform public.save_maintenance_with_links(
+      jsonb_build_object('id', 'm-idem-1', 'date', '2026-12-16', 'title', '다른정비', 'items', '[]'::jsonb),
+      '[]'::jsonb, null, true, 'req-maint-001'
+    );
+    raise exception 'T06 different maint payload with same request_id should fail';
+  exception when unique_violation then null;
+  end;
+
+  raise notice 'PASS T06: deleted-record resurrection blocked & request_id idempotency verified';
+end $$;
+
+-- ============================================================================
+-- T07. 직접 INSERT/UPDATE 경로 정합성 검증 (트리거 기반)
+-- ============================================================================
+do $$
+begin
+  -- 1) 직접 UPDATE purchases: 연결된 수량(2) 미만(1)으로 축소 차단
+  begin
+    update public.purchases
+    set rows = jsonb_build_array(jsonb_build_object('id', 'pr-i1', 'qty', 1))
+    where id = 'p-idem-1';
+    set constraints all immediate;
+    raise exception 'T07 direct purchase shrink below linked qty should fail';
+  exception when check_violation then null;
+  end;
+
+  -- 2) 직접 INSERT maintenance_purchase_links: 존재하지 않는 purchase_row_id 차단
+  begin
+    insert into public.maintenance_purchase_links (
+      maintenance_id, maintenance_row_id, purchase_id, purchase_row_id, used_qty
+    ) values ('m-idem-1', 'mr-i1', 'p-idem-1', 'pr-nonexistent', 1);
+    set constraints all immediate;
+    raise exception 'T07 direct link insert with missing row id should fail';
+  exception when foreign_key_violation then null;
+  end;
+
+  -- 3) 직접 INSERT maintenance_purchase_links: 기사용 2 + 신규 4 = 6 > 구매수량 5 초과 차단
+  insert into public.maints (id, date, title, items)
+  values ('m-direct-over', '2026-12-16', '직접초과', jsonb_build_array(jsonb_build_object('id', 'mr-d1', 'qty', 4)));
+  begin
+    insert into public.maintenance_purchase_links (
+      maintenance_id, maintenance_row_id, purchase_id, purchase_row_id, used_qty
+    ) values ('m-direct-over', 'mr-d1', 'p-idem-1', 'pr-i1', 4);
+    set constraints all immediate;
+    raise exception 'T07 direct over-quantity link insert should fail';
+  exception when check_violation then null;
+  end;
+
+  -- 4) 직접 UPDATE maints: 연결된 maintenance_row_id 제거 차단
+  begin
+    update public.maints set items = '[]'::jsonb where id = 'm-idem-1';
+    set constraints all immediate;
+    raise exception 'T07 direct maint item removal while linked should fail';
+  exception when foreign_key_violation then null;
+  end;
+
+  raise notice 'PASS T07: direct INSERT/UPDATE trigger integrity verified';
+end $$;
+
+-- ============================================================================
+-- T08. 34개 테이블 2회 반복 복구(중복 없음) + 시퀀스 하향 방지 + 누락키 vs 명시적 null + UNIQUE 충돌 롤백
+-- ============================================================================
+do $$
+declare
+  v_seq_name text := pg_catalog.pg_get_serial_sequence('public.layout_hotspots', 'id');
+  v_seq_before bigint;
+  v_seq_after bigint;
+  v_cnt integer;
+  v_active boolean;
+  v_memo text;
+begin
+  perform pg_temp.set_user('11111111-1111-1111-1111-111111111111', 'admin@tm.co.kr');
+
+  -- A. 기존 시퀀스를 600으로 올린 뒤, 최대 ID가 500인 백업을 복구해도 시퀀스가 600 아래로 내려가지 않음
+  perform pg_catalog.setval(v_seq_name, 600, true);
+  v_seq_before := pg_catalog.pg_sequence_last_value(v_seq_name::regclass);
+
+  perform public.restore_erp_backup_atomic(
+    jsonb_build_object(
+      'layout_hotspots', jsonb_build_array(jsonb_build_object('id', 500, 'page', 'crusher', 'device', 'pc', 'name', 'H500', 'left', 12)),
+      'vendors', jsonb_build_array(jsonb_build_object('id', 'v-34', 'code', 'V34', 'name', '34거래처')),
+      'dispatch_customers', jsonb_build_array(jsonb_build_object('id', 'dc-null-test', 'name', '기본값검증거래처'))
+    ),
+    '{}'::jsonb
+  );
+
+  v_seq_after := pg_catalog.pg_sequence_last_value(v_seq_name::regclass);
+  if v_seq_after < v_seq_before then
+    raise exception 'T08 sequence lowered! before=% after=%', v_seq_before, v_seq_after;
+  end if;
+
+  -- B. 동일 백업 2회 반복 복구 시 중복 행 없음
+  select count(*) into v_cnt from public.vendors where id = 'v-34';
+  if v_cnt <> 1 then raise exception 'T08 repeat restore duplicated vendor row'; end if;
+
+  -- C. 누락 키(active, memo 생략)는 기본값(true, '') 보존 확인
+  select active, memo into v_active, v_memo from public.dispatch_customers where id = 'dc-null-test';
+  if v_active is not true or v_memo <> '' then
+    raise exception 'T08 omitted keys did not preserve defaults (active=%, memo=%)', v_active, v_memo;
+  end if;
+
+  -- D. 명시적 null 전달 시 NOT NULL 컬럼(active)은 제약조건 위반으로 차단 (누락 키와 명확히 구분)
+  begin
+    perform public.restore_erp_backup_atomic(
+      jsonb_build_object(
+        'dispatch_customers', jsonb_build_array(jsonb_build_object('id', 'dc-null-fail', 'name', '널실패', 'active', null))
+      ),
+      '{}'::jsonb
+    );
+    raise exception 'T08 explicit null on NOT NULL column should fail';
+  exception when not_null_violation then null;
+  end;
+
+  -- E. 기존 DB와 다른 ID의 UNIQUE 충돌(layout_hotspots (page,device,name)) → 전체 롤백
+  begin
+    perform public.restore_erp_backup_atomic(
+      jsonb_build_object(
+        'vendors', jsonb_build_array(jsonb_build_object('id', 'v-should-rollback', 'name', '롤백대상')),
+        'layout_hotspots', jsonb_build_array(jsonb_build_object('id', 505, 'page', 'crusher', 'device', 'pc', 'name', 'H500'))
+      ),
+      '{}'::jsonb
+    );
+    raise exception 'T08 layout_hotspots UNIQUE conflict should fail';
+  exception when unique_violation then null;
+  end;
+  select count(*) into v_cnt from public.vendors where id = 'v-should-rollback';
+  if v_cnt <> 0 then raise exception 'T08 UNIQUE conflict did not roll back vendors!'; end if;
+
+  raise notice 'PASS T08: repeat restore idempotency, monotonic seq (>=600), missing-vs-null, UNIQUE conflict rollback';
+end $$;

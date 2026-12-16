@@ -78,13 +78,19 @@
 6. 스테이징에서 관리자/사무실/현장/기사 역할별 실사용 검증 후 클라이언트에서 신규 RPC 점진 전환.
 
 ### 원복(롤백) 계획
-- **RPC/트리거 즉시 원복**:
-  - `drop trigger if exists trg_purchases_link_integrity_deferred, trg_purchases_validate_rows_before, trg_purchases_bump_row_version on public.purchases;`
-  - `drop trigger if exists trg_maints_link_integrity_deferred, trg_maints_validate_items_before, trg_maints_bump_row_version on public.maints;`
-  - `drop trigger if exists trg_links_integrity_deferred, trg_links_validate_scale_before on public.maintenance_purchase_links;`
-  - `replace_maintenance_purchase_links` 및 `capture_order`/`capture_trip`은 기존 마이그레이션(`20261002042000`, `20260914014500`) 본문으로 재적용.
-  - 신규 RPC(`save_maintenance_with_links`, `save_purchase_safe`, `move_record_to_trash_atomic`, `restore_deleted_record_atomic`, `restore_erp_backup_atomic`)는 `drop function if exists ...`로 제거 가능(기존 데이터 손실 없음).
-- **`row_version` 컬럼**: 원복 시 기존 앱과 충돌하지 않으므로 유지해도 안전하며, 완전 제거가 필요하면 `alter table ... drop column if exists row_version;` 실행.
+- **실행 가능한 검토용 원복 SQL**: `supabase/review/phase3_99_rollback_review.sql` (독립 로컬 PostgreSQL 16에서 적용 → 원복 → 재적용 검증 완료)
+- **트리거 개별 원복 문법 (PostgreSQL은 `DROP TRIGGER`당 1개 트리거만 허용)**:
+  - `drop trigger if exists trg_purchases_link_integrity_deferred on public.purchases;`
+  - `drop trigger if exists trg_purchases_validate_rows_before on public.purchases;`
+  - `drop trigger if exists trg_purchases_bump_row_version on public.purchases;`
+  - `drop trigger if exists trg_maints_link_integrity_deferred on public.maints;`
+  - `drop trigger if exists trg_maints_validate_items_before on public.maints;`
+  - `drop trigger if exists trg_maints_bump_row_version on public.maints;`
+  - `drop trigger if exists trg_links_integrity_deferred on public.maintenance_purchase_links;`
+  - `drop trigger if exists trg_links_validate_scale_before on public.maintenance_purchase_links;`
+- `replace_maintenance_purchase_links` 및 `capture_order`/`capture_trip`은 기존 마이그레이션(`20261002042000`, `20260914014500`) 본문으로 재적용합니다.
+- 신규 RPC(`save_maintenance_with_links`, `save_purchase_safe`, `move_record_to_trash_atomic`, `restore_deleted_record_atomic`, `restore_erp_backup_atomic`)는 `drop function if exists ...`로 제거 가능합니다(기존 데이터 손실 없음).
+- **`row_version` 컬럼**: 원복 시 기존 앱과 충돌하지 않으므로 유지해도 안전하며, 완전 제거가 필요하면 `alter table ... drop column if exists row_version;`을 별도 실행합니다.
 
 ---
 

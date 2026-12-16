@@ -76,6 +76,9 @@ declare
   v_caller record;
   v_record_json jsonb;
   v_links_json jsonb := '[]'::jsonb;
+  v_expected_link_count integer := 0;
+  v_deleted_links integer := 0;
+  v_deleted_rows integer := 0;
   v_link_count integer := 0;
   v_purchase_ids text[];
   v_trash_id text;
@@ -95,7 +98,7 @@ begin
     raise exception '삭제 대상 ID가 비어 있습니다.' using errcode = '22023';
   end if;
 
-  -- 구매·정비는 일관된 잠금 순서(구매 → 정비) 적용
+  -- 구매·정비는 일관된 잠금 순서(구매 → 정비) 적용, 기타 테이블도 동일 ID 동시 삭제 직렬화
   if p_source_table = 'purchases' then
     perform private.erp_lock_purchase_maint_scope(array[p_record_id], array[]::text[]);
     select count(*) into v_link_count
@@ -120,11 +123,18 @@ begin
       from public.maintenance_purchase_links l
       where l.maintenance_id = p_record_id;
 
+      v_expected_link_count := jsonb_array_length(v_links_json);
       v_record_json := v_record_json || jsonb_build_object('__maintenance_purchase_links', v_links_json);
 
       delete from public.maintenance_purchase_links where maintenance_id = p_record_id;
+      get diagnostics v_deleted_links = row_count;
+      if v_deleted_links <> v_expected_link_count then
+        raise exception '정비(%) 구매연결 삭제 건수 불일치(예상 %건 vs 실제 %건)로 휴지통 이동을 롤백했습니다.',
+          p_record_id, v_expected_link_count, v_deleted_links using errcode = '42501';
+      end if;
     end if;
   else
+    perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('erp:trash:' || p_source_table || ':' || p_record_id, 0));
     execute format('select to_jsonb(t) from public.%I t where t.id::text = $1 for update', p_source_table)
       into v_record_json
       using p_record_id;
@@ -152,13 +162,18 @@ begin
 
   execute format('delete from public.%I where id::text = $1', p_source_table)
     using p_record_id;
+  get diagnostics v_deleted_rows = row_count;
+  if v_deleted_rows <> 1 then
+    raise exception '원본 레코드(%/%) 삭제 영향 행 수가 1건이 아니어서(%건, RLS 또는 동시 삭제 의심) 전체 롤백했습니다.',
+      p_source_table, p_record_id, v_deleted_rows using errcode = '42501';
+  end if;
 
   return jsonb_build_object(
     'ok', true,
     'trash_id', v_trash_id,
     'source_table', p_source_table,
     'record_id', p_record_id,
-    'removed_links', jsonb_array_length(v_links_json)
+    'removed_links', v_deleted_links
   );
 end;
 $$;
@@ -346,7 +361,16 @@ begin
     ) using v_clean_data;
   end if;
 
-  delete from public.deleted_records where id = v_trash.id;
+  declare
+    v_deleted_trash integer := 0;
+  begin
+    delete from public.deleted_records where id = v_trash.id;
+    get diagnostics v_deleted_trash = row_count;
+    if v_deleted_trash <> 1 then
+      raise exception '휴지통 레코드(%) 정리 영향 행 수가 1건이 아니어서(%건, RLS 또는 동시 복구 의심) 복구를 전체 롤백했습니다.',
+        v_trash.id, v_deleted_trash using errcode = '42501';
+    end if;
+  end;
 
   return jsonb_build_object(
     'ok', true,

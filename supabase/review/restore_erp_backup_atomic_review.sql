@@ -247,6 +247,8 @@ begin
   v_rows := coalesce(p_payload -> 'layout_hotspots', '[]'::jsonb);
   if jsonb_array_length(v_rows) > 0 then
     perform private.erp_assert_allowed_row_keys('layout_hotspots', v_rows, array['id','page','device','name','left','top','width','height','updated_at']);
+    -- 복구 중 동시 INSERT로 인한 IDENTITY 시퀀스 충돌 방지
+    lock table public.layout_hotspots in share row exclusive mode;
     -- (page, device, name) UNIQUE 충돌 사전 검사 (다른 id와 충돌 차단)
     select format('(%s, %s, %s): existing=%s vs incoming=%s', h.page, h.device, h.name, h.id, (r ->> 'id'))
     into v_conflict
@@ -1033,16 +1035,26 @@ begin
     end if;
   end loop;
 
-  -- 5. layout_hotspots IDENTITY 시퀀스 동기화 (모든 검증 통과 직후 실행;
-  --    PostgreSQL setval은 롤백되지 않으므로 최후미에 실행하며, 증가 방향 동기화라 향후 ID 충돌을 방지함)
+  -- 4-B. 지연 제약조건(DEFERRABLE FK/CONSTRAINT TRIGGER)을 setval 이전에 즉시 검증하여
+  --      setval(비롤백) 이후 지연 제약조건 실패로 롤백되는 가능성을 최소화한다.
+  set constraints all immediate;
+
+  -- 5. layout_hotspots IDENTITY 시퀀스 동기화 (기존 시퀀스 값보다 절대 낮추지 않음 + 동시 INSERT 차단)
   if v_hotspot_restored then
     v_hotspot_seq := pg_catalog.pg_get_serial_sequence('public.layout_hotspots', 'id');
     if v_hotspot_seq is not null then
-      perform pg_catalog.setval(
-        v_hotspot_seq,
-        greatest((select coalesce(max(id), 1) from public.layout_hotspots), 1),
-        true
-      );
+      declare
+        v_current_seq bigint := 0;
+        v_max_id bigint := 0;
+        v_target_seq bigint := 1;
+      begin
+        v_current_seq := coalesce(pg_catalog.pg_sequence_last_value(v_hotspot_seq::regclass), 0);
+        select coalesce(max(id), 0) into v_max_id from public.layout_hotspots;
+        v_target_seq := greatest(v_current_seq, v_max_id, 1);
+        if v_target_seq > v_current_seq then
+          perform pg_catalog.setval(v_hotspot_seq, v_target_seq, true);
+        end if;
+      end;
     end if;
   end if;
 

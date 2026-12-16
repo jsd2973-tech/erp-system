@@ -578,16 +578,105 @@ revoke all on function public.replace_maintenance_purchase_links(text, jsonb) fr
 grant execute on function public.replace_maintenance_purchase_links(text, jsonb) to authenticated;
 
 -- ----------------------------------------------------------------------------
+-- 6-B. 저장 재시도 및 중복 요청 방지용 멱등성 저장소 (private 스키마, 직접 접근 차단)
+--      - 응답 유실 후 동일 p_request_id + 동일 payload 재전송 시 중복 생성 없이 기존 결과 반환
+--      - 동일 p_request_id에 다른 payload/대상이 전달되면 idempotency_conflict(23505)로 차단
+-- ----------------------------------------------------------------------------
+create table if not exists private.erp_save_idempotency (
+  request_id text primary key,
+  target_table text not null,
+  target_id text not null,
+  payload_hash text not null,
+  response jsonb not null,
+  created_by uuid,
+  created_at timestamptz not null default now()
+);
+
+revoke all on table private.erp_save_idempotency from public, anon, authenticated;
+
+create or replace function private.erp_check_idempotency(
+  p_request_id text,
+  p_target_table text,
+  p_target_id text,
+  p_payload_hash text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_rec private.erp_save_idempotency;
+begin
+  if nullif(btrim(coalesce(p_request_id, '')), '') is null then
+    return null;
+  end if;
+
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('erp:req:' || btrim(p_request_id), 0));
+
+  select * into v_rec
+  from private.erp_save_idempotency
+  where request_id = btrim(p_request_id);
+
+  if not found then
+    return null;
+  end if;
+
+  if v_rec.target_table <> p_target_table
+     or v_rec.target_id <> p_target_id
+     or v_rec.payload_hash <> p_payload_hash then
+    raise exception 'idempotency_conflict: 동일한 요청 식별자(%)에 서로 다른 대상 또는 내용이 전달되어 차단했습니다.',
+      btrim(p_request_id) using errcode = '23505';
+  end if;
+
+  return v_rec.response || jsonb_build_object('idempotent_replay', true);
+end;
+$$;
+
+create or replace function private.erp_store_idempotency(
+  p_request_id text,
+  p_target_table text,
+  p_target_id text,
+  p_payload_hash text,
+  p_response jsonb
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if nullif(btrim(coalesce(p_request_id, '')), '') is null then
+    return;
+  end if;
+
+  insert into private.erp_save_idempotency (
+    request_id, target_table, target_id, payload_hash, response, created_by
+  ) values (
+    btrim(p_request_id), p_target_table, p_target_id, p_payload_hash, p_response, auth.uid()
+  );
+end;
+$$;
+
+revoke all on function private.erp_check_idempotency(text, text, text, text) from public, anon, authenticated;
+revoke all on function private.erp_store_idempotency(text, text, text, text, jsonb) from public, anon, authenticated;
+
+-- ----------------------------------------------------------------------------
 -- 7. 정비 본문 + 구매 연결 단일 트랜잭션 저장 RPC
+--    - 명시적 신규 등록(p_is_new=true AND p_expected_version IS NULL)만 INSERT 허용
+--    - 삭제된 정비에 대한 오래된 화면 수정 요청 시 재생성 금지(deleted_conflict 40001)
+--    - p_request_id 기반 응답 유실 재시도 멱등성 보장 / 상이 내용 차단
 --    - 현장직원 maint_new 신규 등록 보존 / 기존 수정 권한 분리
---    - row_version 기반 낙관적 동시성 충돌 차단
 --    - maints의 "supplyTotal" / "vatTotal" 카멜케이스 컬럼명 정확히 사용
 -- ----------------------------------------------------------------------------
+drop function if exists public.save_maintenance_with_links(jsonb, jsonb, bigint, boolean);
+
 create or replace function public.save_maintenance_with_links(
   p_maint jsonb,
   p_links jsonb default '[]'::jsonb,
   p_expected_version bigint default null,
-  p_is_new boolean default false
+  p_is_new boolean default false,
+  p_request_id text default null
 )
 returns jsonb
 language plpgsql
@@ -596,11 +685,15 @@ set search_path = ''
 as $$
 declare
   v_maint_id text := btrim(coalesce(p_maint ->> 'id', ''));
+  v_req_id text := nullif(btrim(coalesce(p_request_id, '')), '');
+  v_payload_hash text;
+  v_replay jsonb;
   v_existing record;
   v_purchase_ids text[];
   v_saved_maint public.maints;
   v_saved_links jsonb;
   v_bad_qty text;
+  v_response jsonb;
 begin
   if p_maint is null or jsonb_typeof(p_maint) <> 'object' then
     raise exception '정비 본문 데이터가 올바르지 않습니다.' using errcode = '22023';
@@ -608,11 +701,29 @@ begin
   if v_maint_id = '' then
     raise exception '정비 ID는 필수입니다.' using errcode = '22023';
   end if;
+  if p_is_new and p_expected_version is not null then
+    raise exception '신규 정비 등록 요청에는 p_expected_version을 전달할 수 없습니다.' using errcode = '22023';
+  end if;
   if p_links is null then
     p_links := '[]'::jsonb;
   end if;
   if jsonb_typeof(p_links) <> 'array' then
     raise exception '구매 연결 목록은 배열이어야 합니다.' using errcode = '22023';
+  end if;
+
+  if v_req_id is not null then
+    v_payload_hash := pg_catalog.md5(
+      jsonb_build_object(
+        'maint', p_maint,
+        'links', p_links,
+        'expected_version', p_expected_version,
+        'is_new', p_is_new
+      )::text
+    );
+    v_replay := private.erp_check_idempotency(v_req_id, 'maints', v_maint_id, v_payload_hash);
+    if v_replay is not null then
+      return v_replay;
+    end if;
   end if;
 
   -- 소수점 3자리 초과 사전 차단
@@ -648,7 +759,13 @@ begin
   where m.id = v_maint_id;
 
   if not found then
-    -- 신규 등록: 현장직원 maint_new 포함 허용
+    -- 수정 요청(p_is_new=false) 또는 기존 버전 전달 요청인데 대상이 삭제된 경우 재생성 차단
+    if not p_is_new or p_expected_version is not null then
+      raise exception 'deleted_conflict: 수정 대상 정비(%)가 이미 삭제되어 저장할 수 없습니다. 삭제된 데이터 재생성을 차단했습니다.',
+        v_maint_id using errcode = '40001';
+    end if;
+
+    -- 명시적 신규 등록만 INSERT 허용 (현장직원 maint_new 권한 보존)
     if not private.erp_can_create_maint() then
       raise exception '정비 신규 등록 권한이 없습니다.' using errcode = '42501';
     end if;
@@ -680,7 +797,7 @@ begin
     )
     returning * into v_saved_maint;
   else
-    -- 기존 수정: 현장직원의 임의 수정 차단, 버전 충돌 검사
+    -- 기존 수정: 신규 ID 중복 차단, 현장직원의 임의 수정 차단, 버전 충돌 검사
     if p_is_new then
       raise exception '이미 등록된 정비 ID(%)입니다. 저장 결과를 먼저 확인하세요.', v_maint_id using errcode = '23505';
     end if;
@@ -755,27 +872,36 @@ begin
   from public.maintenance_purchase_links l
   where l.maintenance_id = v_maint_id;
 
-  return jsonb_build_object(
+  v_response := jsonb_build_object(
     'ok', true,
     'id', v_saved_maint.id,
     'row_version', v_saved_maint.row_version,
     'maintenance', to_jsonb(v_saved_maint),
     'links', v_saved_links
   );
+
+  if v_req_id is not null then
+    perform private.erp_store_idempotency(v_req_id, 'maints', v_maint_id, v_payload_hash, v_response);
+  end if;
+
+  return v_response;
 end;
 $$;
 
-revoke all on function public.save_maintenance_with_links(jsonb, jsonb, bigint, boolean) from public, anon;
-grant execute on function public.save_maintenance_with_links(jsonb, jsonb, bigint, boolean) to authenticated;
+revoke all on function public.save_maintenance_with_links(jsonb, jsonb, bigint, boolean, text) from public, anon;
+grant execute on function public.save_maintenance_with_links(jsonb, jsonb, bigint, boolean, text) to authenticated;
 
 -- ----------------------------------------------------------------------------
--- 8. 구매 안전 저장 RPC (지급·수취·세금계산서 상태 보존 + row_version 충돌 차단 + 연결 수량 보호)
+-- 8. 구매 안전 저장 RPC (삭제 재생성 방지 + 멱등성 + 지급·수취·세금계산서 상태 보존 + row_version 충돌 차단)
 --    - purchases의 supplytotal / vattotal / itemsummary 소문자 컬럼명 정확히 사용
 -- ----------------------------------------------------------------------------
+drop function if exists public.save_purchase_safe(jsonb, bigint, boolean);
+
 create or replace function public.save_purchase_safe(
   p_purchase jsonb,
   p_expected_version bigint default null,
-  p_is_new boolean default false
+  p_is_new boolean default false,
+  p_request_id text default null
 )
 returns jsonb
 language plpgsql
@@ -784,14 +910,35 @@ set search_path = ''
 as $$
 declare
   v_purchase_id text := btrim(coalesce(p_purchase ->> 'id', ''));
+  v_req_id text := nullif(btrim(coalesce(p_request_id, '')), '');
+  v_payload_hash text;
+  v_replay jsonb;
   v_existing record;
   v_saved public.purchases;
+  v_response jsonb;
 begin
   if p_purchase is null or jsonb_typeof(p_purchase) <> 'object' then
     raise exception '구매 본문 데이터가 올바르지 않습니다.' using errcode = '22023';
   end if;
   if v_purchase_id = '' then
     raise exception '구매 ID는 필수입니다.' using errcode = '22023';
+  end if;
+  if p_is_new and p_expected_version is not null then
+    raise exception '신규 구매 등록 요청에는 p_expected_version을 전달할 수 없습니다.' using errcode = '22023';
+  end if;
+
+  if v_req_id is not null then
+    v_payload_hash := pg_catalog.md5(
+      jsonb_build_object(
+        'purchase', p_purchase,
+        'expected_version', p_expected_version,
+        'is_new', p_is_new
+      )::text
+    );
+    v_replay := private.erp_check_idempotency(v_req_id, 'purchases', v_purchase_id, v_payload_hash);
+    if v_replay is not null then
+      return v_replay;
+    end if;
   end if;
 
   perform private.erp_lock_purchase_maint_scope(array[v_purchase_id], array[]::text[]);
@@ -801,6 +948,12 @@ begin
   where p.id = v_purchase_id;
 
   if not found then
+    -- 수정 요청(p_is_new=false) 또는 기존 버전 전달 요청인데 대상이 삭제된 경우 재생성 차단
+    if not p_is_new or p_expected_version is not null then
+      raise exception 'deleted_conflict: 수정 대상 구매(%)가 이미 삭제되어 저장할 수 없습니다. 삭제된 데이터 재생성을 차단했습니다.',
+        v_purchase_id using errcode = '40001';
+    end if;
+
     insert into public.purchases (
       id, date, vendor, warehouse, rows,
       supplytotal, vattotal, total, itemsummary,
@@ -857,14 +1010,20 @@ begin
     perform private.erp_validate_scoped_links(array[v_purchase_id], array[]::text[]);
   end if;
 
-  return jsonb_build_object(
+  v_response := jsonb_build_object(
     'ok', true,
     'id', v_saved.id,
     'row_version', v_saved.row_version,
     'purchase', to_jsonb(v_saved)
   );
+
+  if v_req_id is not null then
+    perform private.erp_store_idempotency(v_req_id, 'purchases', v_purchase_id, v_payload_hash, v_response);
+  end if;
+
+  return v_response;
 end;
 $$;
 
-revoke all on function public.save_purchase_safe(jsonb, bigint, boolean) from public, anon;
-grant execute on function public.save_purchase_safe(jsonb, bigint, boolean) to authenticated;
+revoke all on function public.save_purchase_safe(jsonb, bigint, boolean, text) from public, anon;
+grant execute on function public.save_purchase_safe(jsonb, bigint, boolean, text) to authenticated;

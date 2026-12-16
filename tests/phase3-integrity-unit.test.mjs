@@ -168,3 +168,52 @@ test("P3-06. dispatch_vehicles 공백 제거 정규화 및 활성 dispatch_drive
   assert.equal(plan.errors.some((e) => e.table === "dispatch_vehicles" && e.code === "unique-conflict"), true);
   assert.equal(plan.errors.some((e) => e.table === "dispatch_drivers" && e.code === "unique-conflict"), true);
 });
+
+test("P3-07. phase3_01 SQL은 삭제된 레코드 재생성 차단(deleted_conflict)과 p_request_id 멱등성 검사를 포함한다", () => {
+  const sql = fs.readFileSync(
+    path.join(rootDir, "supabase/review/phase3_01_purchase_maintenance_integrity_review.sql"),
+    "utf8",
+  );
+  assert.match(sql, /deleted_conflict/);
+  assert.match(sql, /if not p_is_new or p_expected_version is not null then/);
+  assert.match(sql, /erp_check_idempotency/);
+  assert.match(sql, /idempotency_conflict/);
+});
+
+test("P3-08. phase3_02 휴지통 SQL은 연결 삭제·원본 삭제·휴지통 정리의 실제 ROW_COUNT를 검증한다", () => {
+  const sql = fs.readFileSync(
+    path.join(rootDir, "supabase/review/phase3_02_trash_atomic_review.sql"),
+    "utf8",
+  );
+  assert.match(sql, /get diagnostics v_deleted_links = row_count/);
+  assert.match(sql, /get diagnostics v_deleted_rows = row_count/);
+  assert.match(sql, /if v_deleted_rows <> 1 then/);
+  assert.match(sql, /get diagnostics v_deleted_trash = row_count/);
+  assert.match(sql, /if v_deleted_trash <> 1 then/);
+});
+
+test("P3-09. restore_erp_backup_atomic SQL은 지연 제약 즉시 검증 후 layout_hotspots 시퀀스를 하향 없이 동기화한다", () => {
+  const sql = fs.readFileSync(
+    path.join(rootDir, "supabase/review/restore_erp_backup_atomic_review.sql"),
+    "utf8",
+  );
+  assert.match(sql, /lock table public\.layout_hotspots in share row exclusive mode/);
+  assert.match(sql, /set constraints all immediate/);
+  assert.match(sql, /pg_sequence_last_value/);
+  assert.match(sql, /if v_target_seq > v_current_seq then/);
+});
+
+test("P3-10. phase3_99_rollback_review.sql은 PostgreSQL 표준 단일 DROP TRIGGER 문법만 사용한다", () => {
+  const sql = fs.readFileSync(
+    path.join(rootDir, "supabase/review/phase3_99_rollback_review.sql"),
+    "utf8",
+  );
+  const dropTriggerLines = sql
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => /^drop trigger\b/i.test(l));
+  assert.equal(dropTriggerLines.length >= 8, true);
+  for (const line of dropTriggerLines) {
+    assert.equal(line.includes(","), false, `복수 트리거 DROP 금지 위반: ${line}`);
+  }
+});
