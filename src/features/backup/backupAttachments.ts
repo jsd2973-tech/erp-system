@@ -37,6 +37,9 @@ export type AttachmentRestoreItemResult = {
 };
 
 export type AttachmentRestoreSummary = {
+  restoredCount: number;
+  skippedExistingCount: number;
+  failedCount: number;
   restoredFiles: AttachmentRestoreItemResult[];
   skippedExistingFiles: AttachmentRestoreItemResult[];
   failedFiles: AttachmentRestoreItemResult[];
@@ -514,6 +517,9 @@ export const restoreBackupAttachments = async ({
   }
 
   return {
+    restoredCount: restoredFiles.length,
+    skippedExistingCount: skippedExistingFiles.length,
+    failedCount: failedFiles.length,
     restoredFiles,
     skippedExistingFiles,
     failedFiles,
@@ -618,4 +624,206 @@ export const formatCleanupConfirmation = (
     .join("\n");
   const more = candidates.length > 10 ? `\n...외 ${candidates.length - 10}개` : "";
   return `7일 이상 사용되지 않은 첨부파일 ${candidates.length}개(${formatSize(totalBytes)})를 완전히 삭제할까요? 이 작업은 되돌릴 수 없습니다.\n\n${previewLines}${more}`;
+};
+
+export type AttachmentRestorePreviewIssue = {
+  file_name: string;
+  bucket: string;
+  storage_path: string;
+  reason: string;
+};
+
+export type AttachmentRestorePreview = {
+  folderName: string;
+  exportedAt: string;
+  totalManifestCount: number;
+  readyCount: number;
+  issueCount: number;
+  privateFuelCount: number;
+  totalSizeBytes: number;
+  bucketCounts: Record<string, number>;
+  readyEntries: BackupAttachmentManifestEntry[];
+  issues: AttachmentRestorePreviewIssue[];
+};
+
+export const parseAttachmentManifestJson = (
+  rawText: string,
+): { ok: true; exportedAt: string; files: BackupAttachmentManifestEntry[] } | { ok: false; error: string } => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, error: "첨부파일_목록.json 형식이 올바르지 않습니다." };
+  }
+
+  if (Array.isArray(parsed)) {
+    return { ok: true, exportedAt: "", files: parsed as BackupAttachmentManifestEntry[] };
+  }
+
+  if (parsed && typeof parsed === "object" && Array.isArray((parsed as { files?: unknown }).files)) {
+    const obj = parsed as { exported_at?: unknown; files: BackupAttachmentManifestEntry[] };
+    return {
+      ok: true,
+      exportedAt: typeof obj.exported_at === "string" ? obj.exported_at : "",
+      files: obj.files,
+    };
+  }
+
+  return { ok: false, error: "첨부파일_목록.json에서 files 목록을 찾을 수 없습니다." };
+};
+
+/**
+ * 선택한 백업 폴더의 첨부파일_목록.json과 실제 로컬 파일을 업로드 전에 미리 검증한다.
+ * - 버킷 화이트리스트·경로 안전성·로컬 누락·파일 크기·SHA-256 해시를 사전 검사
+ * - 비공개 유류 영수증(fuel-receipts) 건수를 별도 집계해 권한 유지 안내 제공
+ */
+export const prepareAttachmentRestorePreview = async ({
+  folderName,
+  exportedAt,
+  manifestFiles,
+  readLocalBlob,
+  onProgress,
+}: {
+  folderName: string;
+  exportedAt: string;
+  manifestFiles: BackupAttachmentManifestEntry[];
+  readLocalBlob: (manifestFileName: string) => Promise<Blob | null>;
+  onProgress?: (current: number, total: number) => void;
+}): Promise<AttachmentRestorePreview> => {
+  const savedEntries = manifestFiles.filter((entry) => entry && entry.status === "saved");
+  const readyEntries: BackupAttachmentManifestEntry[] = [];
+  const issues: AttachmentRestorePreviewIssue[] = [];
+  const bucketCounts: Record<string, number> = {};
+  let totalSizeBytes = 0;
+  let privateFuelCount = 0;
+
+  for (let index = 0; index < savedEntries.length; index += 1) {
+    const entry = savedEntries[index];
+    onProgress?.(index + 1, savedEntries.length);
+
+    let bucket = entry.bucket;
+    let storagePath = entry.storage_path;
+    if ((!bucket || !storagePath) && entry.original_url) {
+      const parsed = splitBucketAndPath(getStorageObjectKeyFromUrl(entry.original_url));
+      bucket = bucket || parsed.bucket;
+      storagePath = storagePath || parsed.path;
+    }
+
+    const pathCheck = validateStorageRestorePath(bucket, storagePath);
+    if (!pathCheck.valid) {
+      issues.push({
+        file_name: entry.file_name,
+        bucket,
+        storage_path: storagePath,
+        reason: pathCheck.reason,
+      });
+      continue;
+    }
+
+    const blob = await readLocalBlob(entry.file_name);
+    if (!blob) {
+      issues.push({
+        file_name: entry.file_name,
+        bucket,
+        storage_path: storagePath,
+        reason: "백업 폴더에 원본 첨부파일이 누락되었습니다.",
+      });
+      continue;
+    }
+
+    if (entry.size_bytes > 0 && blob.size !== entry.size_bytes) {
+      issues.push({
+        file_name: entry.file_name,
+        bucket,
+        storage_path: storagePath,
+        reason: `파일 크기 불일치(목록 ${entry.size_bytes}B vs 실제 ${blob.size}B)`,
+      });
+      continue;
+    }
+
+    if (entry.sha256) {
+      const actualHash = await computeBlobSha256(blob);
+      if (actualHash && actualHash !== entry.sha256) {
+        issues.push({
+          file_name: entry.file_name,
+          bucket,
+          storage_path: storagePath,
+          reason: "SHA-256 해시 불일치(파일 손상 의심)",
+        });
+        continue;
+      }
+    }
+
+    readyEntries.push({
+      ...entry,
+      bucket,
+      storage_path: storagePath,
+    });
+    bucketCounts[bucket] = (bucketCounts[bucket] || 0) + 1;
+    totalSizeBytes += blob.size;
+    if (bucket === "fuel-receipts") {
+      privateFuelCount += 1;
+    }
+  }
+
+  return {
+    folderName,
+    exportedAt,
+    totalManifestCount: savedEntries.length,
+    readyCount: readyEntries.length,
+    issueCount: issues.length,
+    privateFuelCount,
+    totalSizeBytes,
+    bucketCounts,
+    readyEntries,
+    issues,
+  };
+};
+
+export const formatAttachmentRestoreConfirmation = (
+  preview: AttachmentRestorePreview,
+  formatSize: (bytes: number) => string,
+  retryCount?: number,
+): string => {
+  const bucketLines = Object.entries(preview.bucketCounts)
+    .map(([bucket, count]) => `- ${bucket}: ${count}개${bucket === "fuel-receipts" ? " (비공개 버킷 권한 유지)" : ""}`)
+    .join("\n");
+
+  if (typeof retryCount === "number" && retryCount > 0) {
+    return `첨부파일 복구 실패 건 ${retryCount}개만 재시도할까요?\n\n- 이미 존재하는 원격 파일은 덮어쓰지 않고 건너뜁니다.\n- 유류 영수증(fuel-receipts)은 비공개 버킷 권한을 그대로 유지합니다.`;
+  }
+
+  const issueNote = preview.issueCount > 0
+    ? `\n- 누락/손상 제외: ${preview.issueCount}개`
+    : "";
+
+  return `선택한 백업 폴더(${preview.folderName})의 첨부파일 원본 ${preview.readyCount}개(${formatSize(preview.totalSizeBytes)})를 스토리지로 복구할까요?\n\n${bucketLines}${issueNote}\n\n※ 이미 스토리지에 존재하는 파일은 덮어쓰지 않고 건너뛰며, 유류 영수증은 비공개 버킷 권한을 유지합니다.`;
+};
+
+/**
+ * Supabase Storage list API로 특정 경로의 파일 존재 여부를 확인한다.
+ * (기존 파일 무단 덮어쓰기 방지용)
+ */
+export const checkStorageObjectExists = async ({
+  listFolder,
+  storagePath,
+}: {
+  listFolder: (
+    dirPath: string,
+    options: { limit: number; search: string },
+  ) => Promise<{ data: Array<{ name?: string | null }> | null; error: { message: string } | null }>;
+  storagePath: string;
+}): Promise<boolean> => {
+  const normalized = storagePath.trim().replace(/^\/+/, "");
+  if (!normalized) return false;
+  const lastSlash = normalized.lastIndexOf("/");
+  const dirPath = lastSlash >= 0 ? normalized.slice(0, lastSlash) : "";
+  const fileName = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  if (!fileName) return false;
+
+  const { data, error } = await listFolder(dirPath, { limit: 100, search: fileName });
+  if (error || !Array.isArray(data)) {
+    throw new Error(error?.message || "기존 파일 존재 여부 확인 실패");
+  }
+  return data.some((item) => String(item?.name || "") === fileName);
 };

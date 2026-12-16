@@ -85,10 +85,17 @@ import {
   fetchFullBackupSnapshot,
 } from "./features/backup/backupCatalog";
 import {
+  checkStorageObjectExists,
   collectAllAttachmentReferences,
   computeSafeCleanupCandidates,
   downloadBackupAttachments,
+  formatAttachmentRestoreConfirmation,
   formatCleanupConfirmation,
+  parseAttachmentManifestJson,
+  prepareAttachmentRestorePreview,
+  restoreBackupAttachments,
+  type AttachmentRestorePreview,
+  type AttachmentRestoreSummary,
 } from "./features/backup/backupAttachments";
 import {
   executeRestorePlan,
@@ -8393,6 +8400,20 @@ function BackupPermissionPage({
 }: any) {
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restoreBusy, setRestoreBusy] = useState(false);
+  const [attachmentRestoreBusy, setAttachmentRestoreBusy] = useState(false);
+  const [attachmentRestoreProgress, setAttachmentRestoreProgress] = useState<{
+    current: number;
+    total: number;
+    label: string;
+  } | null>(null);
+  type BackupDirHandle = {
+    name?: string;
+    getDirectoryHandle: (name: string) => Promise<BackupDirHandle>;
+    getFileHandle: (name: string) => Promise<{ getFile: () => Promise<File> }>;
+  };
+  const [attachmentRestoreDirHandle, setAttachmentRestoreDirHandle] = useState<BackupDirHandle | null>(null);
+  const [attachmentRestorePreview, setAttachmentRestorePreview] = useState<AttachmentRestorePreview | null>(null);
+  const [attachmentRestoreResult, setAttachmentRestoreResult] = useState<AttachmentRestoreSummary | null>(null);
   const [attachmentBackupBusy, setAttachmentBackupBusy] = useState(false);
   const [attachmentBackupProgress, setAttachmentBackupProgress] = useState("");
   const [storageCleanupBusy, setStorageCleanupBusy] = useState(false);
@@ -8750,9 +8771,11 @@ function BackupPermissionPage({
       });
 
       if (!execution.ok) {
-        const appliedSummary = execution.appliedTables.length
-          ? `\n\n이미 반영된 테이블(${execution.appliedTables.length}개): ${execution.appliedTables.map((t) => `${t.label}(${t.count}건)`).join(", ")}`
-          : "\n\nDB에 반영된 변경사항은 없습니다.";
+        const appliedSummary = execution.outcomeUnknown
+          ? "\n\n※ 네트워크 또는 응답 검증 오류로 서버 실제 반영 여부를 확인할 수 없습니다. 전체 롤백됐다고 단정하지 말고 실제 DB 데이터를 먼저 확인하세요."
+          : execution.appliedTables.length
+            ? `\n\n이미 반영된 테이블(${execution.appliedTables.length}개): ${execution.appliedTables.map((t) => `${t.label}(${t.count}건)`).join(", ")}`
+            : "\n\nDB에 반영된 변경사항은 없습니다.";
         throw new Error(
           `${execution.failedTable?.label || execution.failedTable?.table} 복구 중단: ${execution.failedTable?.error}${appliedSummary}`,
         );
@@ -8779,6 +8802,160 @@ function BackupPermissionPage({
       alert(error?.message || "백업 복구 중 오류가 발생했습니다.");
     } finally {
       setRestoreBusy(false);
+    }
+  };
+
+  const readBackupAttachmentBlob = async (rootDirHandle: BackupDirHandle, manifestFileName: string): Promise<Blob | null> => {
+    const normalized = String(manifestFileName || "").trim().replace(/^\/+/, "");
+    if (!normalized || normalized.includes("..")) return null;
+    const segments = normalized.split("/").filter(Boolean);
+    if (!segments.length) return null;
+
+    try {
+      let dir = rootDirHandle;
+      for (let i = 0; i < segments.length - 1; i += 1) {
+        dir = await dir.getDirectoryHandle(segments[i]);
+      }
+      const fileHandle = await dir.getFileHandle(segments[segments.length - 1]);
+      return await fileHandle.getFile();
+    } catch {
+      return null;
+    }
+  };
+
+  const selectAttachmentRestoreFolder = async () => {
+    if (!isAdmin) return alert("첨부파일 복구는 관리자만 실행할 수 있습니다.");
+    if (attachmentRestoreBusy || restoreBusy) return;
+
+    const picker = (window as Window & {
+      showDirectoryPicker?: (opts?: { mode?: string; startIn?: string }) => Promise<BackupDirHandle>;
+    }).showDirectoryPicker;
+    if (typeof picker !== "function") {
+      alert("첨부파일 폴더 복구는 PC용 Edge 또는 Chrome에서 사용할 수 있습니다.");
+      return;
+    }
+
+    let selectedDir: BackupDirHandle;
+    try {
+      selectedDir = await picker.call(window, { mode: "read", startIn: "downloads" });
+    } catch (error: unknown) {
+      const err = error as { name?: string; message?: string } | null;
+      if (err?.name !== "AbortError") alert(err?.message || "백업 폴더를 열 수 없습니다.");
+      return;
+    }
+
+    setAttachmentRestoreBusy(true);
+    setAttachmentRestoreProgress({ current: 0, total: 1, label: "첨부파일 목록 검사 중" });
+    setAttachmentRestoreResult(null);
+
+    try {
+      let manifestText = "";
+      try {
+        const manifestHandle = await selectedDir.getFileHandle("첨부파일_목록.json");
+        const manifestFile = await manifestHandle.getFile();
+        manifestText = await manifestFile.text();
+      } catch {
+        throw new Error("선택한 폴더에서 '첨부파일_목록.json' 파일을 찾을 수 없습니다. 첨부 포함 백업 폴더를 선택하세요.");
+      }
+
+      const parsedManifest = parseAttachmentManifestJson(manifestText);
+      if (!parsedManifest.ok) {
+        throw new Error(parsedManifest.error);
+      }
+
+      const preview = await prepareAttachmentRestorePreview({
+        folderName: selectedDir.name || "선택한 백업 폴더",
+        exportedAt: parsedManifest.exportedAt,
+        manifestFiles: parsedManifest.files,
+        readLocalBlob: (manifestFileName) => readBackupAttachmentBlob(selectedDir, manifestFileName),
+        onProgress: (current, total) => setAttachmentRestoreProgress({ current, total, label: "첨부 무결성 미리보기 검사" }),
+      });
+
+      setAttachmentRestoreDirHandle(selectedDir);
+      setAttachmentRestorePreview(preview);
+      showToast(`첨부 백업 미리보기 완료: 복구 가능 ${preview.readyCount}개${preview.issueCount ? ` · 누락/손상 ${preview.issueCount}개` : ""}`);
+    } catch (error: unknown) {
+      setAttachmentRestoreDirHandle(null);
+      setAttachmentRestorePreview(null);
+      alert(error instanceof Error ? error.message : "첨부 백업 폴더 미리보기 중 오류가 발생했습니다.");
+    } finally {
+      setAttachmentRestoreBusy(false);
+      setAttachmentRestoreProgress(null);
+    }
+  };
+
+  const runAttachmentRestore = async (retryOnly = false) => {
+    if (!isAdmin) return alert("첨부파일 복구는 관리자만 실행할 수 있습니다.");
+    if (attachmentRestoreBusy || restoreBusy) return;
+    if (!attachmentRestoreDirHandle || !attachmentRestorePreview) {
+      return alert("먼저 첨부 백업 폴더를 선택해 미리보기를 확인하세요.");
+    }
+
+    const retryKeys = retryOnly
+      ? new Set<string>(attachmentRestoreResult?.retryableKeys || [])
+      : undefined;
+
+    if (retryOnly && (!retryKeys || retryKeys.size === 0)) {
+      return alert("재시도할 실패 첨부파일이 없습니다.");
+    }
+    if (!retryOnly && attachmentRestorePreview.readyCount === 0) {
+      return alert("복구 가능한 정상 첨부파일이 없습니다.");
+    }
+
+    const confirmMessage = formatAttachmentRestoreConfirmation(
+      attachmentRestorePreview,
+      formatStorageSize,
+      retryOnly ? retryKeys?.size : undefined,
+    );
+    if (!confirm(confirmMessage)) return;
+
+    setAttachmentRestoreBusy(true);
+    setAttachmentRestoreProgress({
+      current: 0,
+      total: retryOnly ? (retryKeys?.size || 1) : attachmentRestorePreview.readyCount,
+      label: retryOnly ? "실패 첨부 재시도 중" : "첨부파일 복구 중",
+    });
+
+    try {
+      const summary = await restoreBackupAttachments({
+        manifestFiles: attachmentRestorePreview.readyEntries,
+        readLocalBlob: (manifestFileName) => readBackupAttachmentBlob(attachmentRestoreDirHandle, manifestFileName),
+        checkRemoteExists: (bucket, storagePath) =>
+          checkStorageObjectExists({
+            listFolder: (dirPath, options) => supabase.storage.from(bucket).list(dirPath, options),
+            storagePath,
+          }),
+        uploadToStorage: (bucket, storagePath, blob, options) =>
+          supabase.storage.from(bucket).upload(storagePath, blob, options),
+        retryOnlyKeys: retryKeys,
+        onProgress: (current, total) => setAttachmentRestoreProgress({
+          current,
+          total,
+          label: retryOnly ? "실패 첨부 재시도" : "첨부파일 복구",
+        }),
+      });
+
+      setAttachmentRestoreResult(summary);
+
+      if (summary.failedCount > 0) {
+        const failLines = summary.failedFiles
+          .slice(0, 8)
+          .map((item) => `- [${item.bucket || "경로오류"}] ${item.storage_path || item.file_name}: ${item.error || "복구 실패"}`)
+          .join("\n");
+        const more = summary.failedFiles.length > 8 ? `\n...외 ${summary.failedFiles.length - 8}건` : "";
+        alert(
+          `첨부파일 복구 결과: 복구 완료 ${summary.restoredCount}건 · 기존 파일 유지(건너뜀) ${summary.skippedExistingCount}건 · 실패 ${summary.failedCount}건\n\n실패 목록:\n${failLines}${more}\n\n아래 '실패 건만 재시도' 버튼으로 실패한 파일만 다시 복구할 수 있습니다.`,
+        );
+      } else {
+        showToast(
+          `첨부파일 복구 완료: 신규 복구 ${summary.restoredCount}건 · 기존 파일 유지 ${summary.skippedExistingCount}건`,
+        );
+      }
+    } catch (error: unknown) {
+      alert(error instanceof Error ? error.message : "첨부파일 복구 중 오류가 발생했습니다.");
+    } finally {
+      setAttachmentRestoreBusy(false);
+      setAttachmentRestoreProgress(null);
     }
   };
 
@@ -8881,9 +9058,105 @@ function BackupPermissionPage({
               <span>{restoreFile?.name || "복구할 JSON 파일 선택"}</span>
               <b>찾아보기</b>
             </label>
-            <button className="danger restore-submit" disabled={restoreBusy || !restoreFile} onClick={restoreJsonBackup}>
+            <button className="danger restore-submit" disabled={restoreBusy || attachmentRestoreBusy || !restoreFile} onClick={restoreJsonBackup}>
               {restoreBusy ? "복구 중..." : "선택한 백업 복구"}
             </button>
+
+            <div className="backup-recommended-box" style={{ marginTop: 14 }}>
+              <strong>첨부파일 원본 복구</strong>
+              <span>백업 폴더의 첨부 원본을 스토리지로 복구합니다. 기존 파일은 덮어쓰지 않으며 유류 영수증 비공개 권한을 유지합니다.</span>
+
+              {attachmentRestoreProgress && (
+                <div role="status" style={{ display: "grid", gap: 4, width: "100%" }}>
+                  <span>
+                    {attachmentRestoreProgress.label}: {attachmentRestoreProgress.current}/{attachmentRestoreProgress.total} (
+                    {attachmentRestoreProgress.total > 0
+                      ? Math.round((attachmentRestoreProgress.current / attachmentRestoreProgress.total) * 100)
+                      : 0}
+                    %)
+                  </span>
+                  <progress
+                    max={Math.max(attachmentRestoreProgress.total, 1)}
+                    value={attachmentRestoreProgress.current}
+                    style={{ width: "100%" }}
+                  />
+                </div>
+              )}
+
+              {attachmentRestorePreview && (
+                <div className="backup-stat-grid" style={{ width: "100%" }}>
+                  <div><b>{attachmentRestorePreview.readyCount}</b><span>복구 가능</span></div>
+                  <div><b>{attachmentRestorePreview.issueCount}</b><span>누락·손상</span></div>
+                  <div><b>{formatStorageSize(attachmentRestorePreview.totalSizeBytes)}</b><span>복구 용량</span></div>
+                </div>
+              )}
+
+              {attachmentRestorePreview && (
+                <span>
+                  폴더: {attachmentRestorePreview.folderName}
+                  {attachmentRestorePreview.privateFuelCount > 0 ? ` · 유류 비공개 영수증 ${attachmentRestorePreview.privateFuelCount}개 포함` : ""}
+                </span>
+              )}
+
+              {!!attachmentRestorePreview?.issues.length && (
+                <div className="storage-cleanup-list" style={{ width: "100%" }}>
+                  {attachmentRestorePreview.issues.slice(0, 5).map((issue) => (
+                    <div key={`${issue.file_name}-${issue.storage_path}`}>
+                      <span>{issue.bucket || "오류"}</span>
+                      <b title={issue.file_name}>{issue.file_name}</b>
+                      <em>{issue.reason}</em>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {attachmentRestoreResult && (
+                <div role="status" style={{ width: "100%" }}>
+                  <span>
+                    최근 복구 결과: 복구 {attachmentRestoreResult.restoredCount}건 · 기존 유지 {attachmentRestoreResult.skippedExistingCount}건 · 실패 {attachmentRestoreResult.failedCount}건
+                  </span>
+                </div>
+              )}
+
+              {!!attachmentRestoreResult?.failedFiles.length && (
+                <div className="storage-cleanup-list" style={{ width: "100%" }}>
+                  {attachmentRestoreResult.failedFiles.slice(0, 5).map((item) => (
+                    <div key={`${item.bucket}/${item.storage_path || item.file_name}`}>
+                      <span>{item.bucket || "오류"}</span>
+                      <b title={item.storage_path || item.file_name}>{item.storage_path || item.file_name}</b>
+                      <em>{item.error || "복구 실패"}</em>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="backup-actions" style={{ width: "100%" }}>
+                <button
+                  type="button"
+                  disabled={attachmentRestoreBusy || restoreBusy || !isAdmin}
+                  onClick={selectAttachmentRestoreFolder}
+                >
+                  {attachmentRestoreBusy ? "처리 중..." : attachmentRestorePreview ? "백업 폴더 다시 선택" : "첨부 백업 폴더 선택"}
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={attachmentRestoreBusy || restoreBusy || !isAdmin || !attachmentRestorePreview || attachmentRestorePreview.readyCount === 0}
+                  onClick={() => void runAttachmentRestore(false)}
+                >
+                  첨부파일 복구 실행
+                </button>
+                {!!attachmentRestoreResult?.failedFiles.length && (
+                  <button
+                    type="button"
+                    disabled={attachmentRestoreBusy || restoreBusy || !isAdmin}
+                    onClick={() => void runAttachmentRestore(true)}
+                  >
+                    실패 건만 재시도 ({attachmentRestoreResult.failedFiles.length}건)
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
           <div className="backup-card storage-cleanup-card">

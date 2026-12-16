@@ -59,10 +59,17 @@ declare
     'dispatch_trip_locations',
     'dispatch_trip_corrections'
   ];
+  v_implemented_tables constant text[] := array[
+    'maintenance_equipment_items',
+    'maintenance_equipment_settings',
+    'maintenance_purchase_links'
+  ];
   v_key text;
   v_rows jsonb;
   v_applied jsonb := '{}'::jsonb;
   v_count integer;
+  v_expected_count integer;
+  v_actual_count integer;
 begin
   -- 1. 서버 측 관리자 권한 엄격 검증 (일반 사용자·미인증 호출 차단)
   if v_caller_uid is null then
@@ -89,7 +96,7 @@ begin
     raise exception 'invalid payload: json object expected' using errcode = '22023';
   end if;
 
-  -- 2. 허용된 34개 업무 테이블 외 키 차단 (dispatch_push_* 등 민감/인증 테이블 복구 금지)
+  -- 2. 허용된 34개 업무 테이블 외 키 차단 + 미구현 테이블 조용한 성공(누락) 차단
   for v_key in select jsonb_object_keys(p_payload) loop
     if not (v_key = any(v_allowed_tables)) then
       raise exception 'disallowed table in backup payload: %', v_key using errcode = '42501';
@@ -97,12 +104,18 @@ begin
     if jsonb_typeof(p_payload -> v_key) <> 'array' then
       raise exception 'invalid table rows (array expected): %', v_key using errcode = '22023';
     end if;
+    -- 검토용 초안에서 아직 UPSERT 블록이 구현되지 않은 테이블에 데이터가 있으면
+    -- 조용히 건너뛰고 ok=true를 반환하지 않도록 즉시 예외로 전체 트랜잭션을 차단한다.
+    if jsonb_array_length(p_payload -> v_key) > 0 and not (v_key = any(v_implemented_tables)) then
+      raise exception 'unimplemented table in atomic restore review draft: % (blocked to prevent silent skip)', v_key
+        using errcode = '0A000';
+    end if;
   end loop;
 
   -- 3. FK 위상 순서대로 단일 트랜잭션 UPSERT (어느 한 테이블이라도 실패 시 전체 자동 ROLLBACK)
   --    기존 데이터 임의 DELETE 없음 (ON CONFLICT (id) DO UPDATE)
-  --    아래 대표 핵심/신규 테이블은 명시적 컬럼 목록을 사용하며,
-  --    운영 DB의 레거시 17개 테이블 컬럼은 docs/backup-restore-schema-and-prod-check.md 점검 후 확정합니다.
+  --    운영 DB 확인 결과 34개 업무 테이블 모두 존재·PK id·RLS 활성화 확인 완료.
+  --    나머지 31개 테이블의 명시적 컬럼 목록을 확정·추가한 뒤 v_implemented_tables에 등록한다.
 
   -- [3-1] maintenance_equipment_items
   v_rows := coalesce(p_payload -> 'maintenance_equipment_items', '[]'::jsonb);
@@ -188,10 +201,18 @@ begin
     v_applied := v_applied || jsonb_build_object('maintenance_purchase_links', v_count);
   end if;
 
-  -- [참고] 나머지 31개 허용 테이블도 운영 DB 실제 컬럼 대조 완료 후
-  -- 동일한 jsonb_populate_recordset + ON CONFLICT (id) DO UPDATE 블록으로
-  -- 위상 순서(기준정보 -> 구매/정비 -> 연결 -> 유류 -> 배차부모 -> 배차자식)에 맞춰 배치합니다.
-  -- 이 파일은 검토·설계용 초안이며 운영 적용 전 전체 34개 블록 완성 및 스테이징 DB 검증이 필수입니다.
+  -- 4. 요청 건수와 실제 반영 건수 교차 검증 (불일치 시 예외 발생 → 전체 트랜잭션 자동 ROLLBACK)
+  for v_key in select jsonb_object_keys(p_payload) loop
+    v_expected_count := jsonb_array_length(p_payload -> v_key);
+    if v_expected_count > 0 then
+      v_actual_count := coalesce((v_applied ->> v_key)::integer, -1);
+      if v_actual_count <> v_expected_count then
+        raise exception 'restored row count mismatch for table %: expected %, actual %',
+          v_key, v_expected_count, v_actual_count
+          using errcode = 'P0001';
+      end if;
+    end if;
+  end loop;
 
   return jsonb_build_object(
     'ok', true,

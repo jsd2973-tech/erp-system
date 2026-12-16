@@ -74,7 +74,7 @@ export const BACKUP_TABLE_SPECS: BackupTableSpec[] = [
   { table: "dispatch_order_vehicles", label: "배차차량배정", orderColumn: "created_at", ascending: true, primaryKey: "id", exportKey: "dispatch_order_vehicles", backupKeys: ["dispatch_order_vehicles", "dispatchOrderVehicles"] },
   { table: "dispatch_trips", label: "운행기록", orderColumn: "created_at", ascending: false, primaryKey: "id", exportKey: "dispatch_trips", backupKeys: ["dispatch_trips", "dispatchTrips"] },
   { table: "dispatch_trip_locations", label: "운행GPS위치", orderColumn: "captured_at", ascending: false, primaryKey: "id", exportKey: "dispatch_trip_locations", backupKeys: ["dispatch_trip_locations", "dispatchTripLocations"] },
-  { table: "dispatch_trip_corrections", label: "운행정정이력", orderColumn: "created_at", ascending: false, primaryKey: "id", exportKey: "dispatch_trip_corrections", backupKeys: ["dispatch_trip_corrections", "dispatchTripCorrections"] },
+  { table: "dispatch_trip_corrections", label: "운행정정이력", orderColumn: "corrected_at", ascending: false, primaryKey: "id", exportKey: "dispatch_trip_corrections", backupKeys: ["dispatch_trip_corrections", "dispatchTripCorrections"] },
 ];
 
 export type BackupSupabaseReader = Pick<SupabaseClient, "from">;

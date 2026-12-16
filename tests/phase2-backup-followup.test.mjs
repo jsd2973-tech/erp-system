@@ -346,6 +346,7 @@ test("15. 비원자적 순차 복구 도중 일부 테이블 저장 실패 시 �
   const result = await executeRestorePlan({
     plan,
     callerIsAdmin: true,
+    allowNonAtomicFallback: true,
     upsertTableRows: async (table) => (table === "items" ? { message: "db error on items" } : null),
   });
   assert.equal(result.ok, false);
@@ -550,6 +551,7 @@ test("23. 동일 백업 파일을 반복 복구해도 중복 레코드가 생성
   await executeRestorePlan({
     plan: plan1,
     callerIsAdmin: true,
+    allowNonAtomicFallback: true,
     upsertTableRows: async (table, rows) => {
       rows.forEach((r) => db.set(`${table}:${r.id}`, r));
       return null;
@@ -572,6 +574,7 @@ test("23. 동일 백업 파일을 반복 복구해도 중복 레코드가 생성
   await executeRestorePlan({
     plan: plan2,
     callerIsAdmin: true,
+    allowNonAtomicFallback: true,
     upsertTableRows: async (table, rows) => {
       rows.forEach((r) => db.set(`${table}:${r.id}`, r));
       return null;

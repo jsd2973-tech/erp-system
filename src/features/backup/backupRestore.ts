@@ -31,6 +31,8 @@ export type RestorePlanResult = {
 export type RestoreExecutionResult = {
   ok: boolean;
   mode: "atomic-rpc" | "sequential-upsert" | "blocked";
+  /** 네트워크/타임아웃 오류로 서버 실제 반영 여부를 확인할 수 없는 경우 true */
+  outcomeUnknown?: boolean;
   appliedTables: Array<{ table: string; label: string; count: number }>;
   failedTable?: { table: string; label: string; error: string };
 };
@@ -654,9 +656,33 @@ const isMissingRpcError = (error: { code?: string; message?: string } | null | u
     || (msg.includes("restore_erp_backup_atomic") && msg.includes("does not exist"));
 };
 
+const isNetworkOrUncertainRpcError = (error: { code?: string; message?: string; status?: number } | null | undefined): boolean => {
+  if (!error) return false;
+  const status = typeof error.status === "number" ? error.status : 0;
+  if (status === 502 || status === 503 || status === 504 || status === 408) return true;
+  const code = String(error.code || "").toUpperCase();
+  if (["FETCH_ERROR", "NETWORK_ERROR", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "ABORT_ERR"].includes(code)) {
+    return true;
+  }
+  const msg = String(error.message || "").toLowerCase();
+  return msg.includes("failed to fetch")
+    || msg.includes("networkerror")
+    || msg.includes("network error")
+    || msg.includes("fetch failed")
+    || msg.includes("load failed")
+    || msg.includes("timed out")
+    || msg.includes("timeout")
+    || msg.includes("econnreset")
+    || msg.includes("etimedout")
+    || msg.includes("aborterror")
+    || msg.includes("connection lost")
+    || msg.includes("bad gateway")
+    || msg.includes("gateway timeout");
+};
+
 export const executeRestorePlan = async ({
   plan,
-  callerIsAdmin = true,
+  callerIsAdmin = false,
   rpcRestoreAtomic,
   allowNonAtomicFallback = false,
   upsertTableRows,
@@ -665,7 +691,10 @@ export const executeRestorePlan = async ({
   callerIsAdmin?: boolean;
   rpcRestoreAtomic?: (
     payloadByTable: Record<string, Record<string, unknown>[]>,
-  ) => PromiseLike<{ error: { code?: string; message: string } | null }>;
+  ) => PromiseLike<{
+    data?: unknown;
+    error: { code?: string; message: string; status?: number; details?: string } | null;
+  }>;
   allowNonAtomicFallback?: boolean;
   upsertTableRows?: (table: string, rows: Record<string, unknown>[]) => PromiseLike<{ message: string } | null>;
 }): Promise<RestoreExecutionResult> => {
@@ -695,23 +724,107 @@ export const executeRestorePlan = async ({
     };
   }
 
-  // 1) 원자적 복구 RPC 경로 우선 사용
+  // 1) 원자적 복구 RPC 경로 (기본 필수)
   if (rpcRestoreAtomic) {
     const payloadByTable: Record<string, Record<string, unknown>[]> = {};
     for (const entry of plan.tablePlans) {
       payloadByTable[entry.spec.table] = entry.rows;
     }
 
-    const { error } = await rpcRestoreAtomic(payloadByTable);
+    let rpcResponse: { data?: unknown; error: { code?: string; message: string; status?: number; details?: string } | null };
+    try {
+      rpcResponse = await rpcRestoreAtomic(payloadByTable);
+    } catch (thrownError: unknown) {
+      const reason = thrownError instanceof Error ? thrownError.message : String(thrownError || "네트워크 예외");
+      return {
+        ok: false,
+        mode: "atomic-rpc",
+        outcomeUnknown: true,
+        appliedTables: [],
+        failedTable: {
+          table: "restore_erp_backup_atomic",
+          label: "네트워크 오류(반영 여부 확인 필요)",
+          error: `네트워크 또는 통신 오류로 서버 복구 결과를 확인할 수 없습니다. 전체 롤백됐다고 단정할 수 없으므로 실제 DB 반영 여부를 반드시 먼저 확인하세요. (${reason})`,
+        },
+      };
+    }
+
+    const { data, error } = rpcResponse || { data: null, error: { message: "빈 RPC 응답" } };
+
     if (!error) {
+      const responseRecord = asPlainRecord(data);
+      if (!responseRecord || responseRecord.ok !== true) {
+        return {
+          ok: false,
+          mode: "atomic-rpc",
+          outcomeUnknown: true,
+          appliedTables: [],
+          failedTable: {
+            table: "restore_erp_backup_atomic",
+            label: "원자적 복구 응답 검증 실패",
+            error: "원자적 복구 RPC가 정상 완료 신호(data.ok === true)를 반환하지 않아 복구 완료로 처리하지 않았습니다. 실제 DB 반영 여부를 확인하세요.",
+          },
+        };
+      }
+
+      const appliedCounts = asPlainRecord(responseRecord.applied ?? responseRecord.restored_counts);
+      if (!appliedCounts) {
+        return {
+          ok: false,
+          mode: "atomic-rpc",
+          outcomeUnknown: true,
+          appliedTables: [],
+          failedTable: {
+            table: "restore_erp_backup_atomic",
+            label: "복구 반영 건수 누락",
+            error: "원자적 복구 RPC 응답에 테이블별 실제 반영 건수(applied)가 없어 정상 완료로 처리하지 않았습니다. 실제 DB 반영 여부를 확인하세요.",
+          },
+        };
+      }
+
+      const mismatches: string[] = [];
+      const appliedTables: Array<{ table: string; label: string; count: number }> = [];
+
+      for (const entry of plan.tablePlans) {
+        const expected = entry.rows.length;
+        const rawActual = appliedCounts[entry.spec.table];
+        const actual = typeof rawActual === "number" && Number.isFinite(rawActual) ? rawActual : null;
+        if (actual === null) {
+          mismatches.push(`${entry.spec.label}(${entry.spec.table}: 요청 ${expected}건 vs 반영 누락)`);
+        } else if (actual !== expected) {
+          mismatches.push(`${entry.spec.label}(${entry.spec.table}: 요청 ${expected}건 vs 실제 반영 ${actual}건)`);
+          appliedTables.push({
+            table: entry.spec.table,
+            label: entry.spec.label,
+            count: actual,
+          });
+        } else {
+          appliedTables.push({
+            table: entry.spec.table,
+            label: entry.spec.label,
+            count: actual,
+          });
+        }
+      }
+
+      if (mismatches.length > 0) {
+        return {
+          ok: false,
+          mode: "atomic-rpc",
+          outcomeUnknown: true,
+          appliedTables,
+          failedTable: {
+            table: "restore_erp_backup_atomic",
+            label: "복구 반영 건수 불일치",
+            error: `요청 건수와 서버 실제 반영 건수가 일치하지 않아 정상 완료로 처리하지 않았습니다. 실제 DB 반영 여부를 확인하세요: ${mismatches.join(", ")}`,
+          },
+        };
+      }
+
       return {
         ok: true,
         mode: "atomic-rpc",
-        appliedTables: plan.tablePlans.map((entry) => ({
-          table: entry.spec.table,
-          label: entry.spec.label,
-          count: entry.rows.length,
-        })),
+        appliedTables,
       };
     }
 
@@ -729,19 +842,42 @@ export const executeRestorePlan = async ({
         };
       }
       // 명시적으로 비원자적 폴백이 허용된 경우에만 아래 순차 저장으로 진행
+    } else if (isNetworkOrUncertainRpcError(error)) {
+      return {
+        ok: false,
+        mode: "atomic-rpc",
+        outcomeUnknown: true,
+        appliedTables: [],
+        failedTable: {
+          table: "restore_erp_backup_atomic",
+          label: "네트워크 오류(반영 여부 확인 필요)",
+          error: `네트워크 또는 응답 지연 오류로 서버 복구 결과를 확인할 수 없습니다. 전체 롤백됐다고 단정할 수 없으므로 실제 DB 반영 여부를 반드시 먼저 확인하세요. (${error.message})`,
+        },
+      };
     } else {
-      // 원자적 RPC 실행 중 오류는 PostgreSQL 트랜잭션에 의해 전체 롤백됨
+      // 서버가 명시적인 PostgreSQL 오류를 반환한 경우 단일 트랜잭션에 의해 전체 롤백됨
       return {
         ok: false,
         mode: "atomic-rpc",
         appliedTables: [],
         failedTable: {
           table: "restore_erp_backup_atomic",
-          label: "원자적 복구 트랜잭션(전체 롤백됨)",
+          label: "원자적 복구 트랜잭션(서버 오류 · 롤백됨)",
           error: error.message,
         },
       };
     }
+  } else if (!allowNonAtomicFallback) {
+    return {
+      ok: false,
+      mode: "blocked",
+      appliedTables: [],
+      failedTable: {
+        table: "restore_erp_backup_atomic",
+        label: "원자적 복구 RPC 미연결",
+        error: "원자적 복구 RPC(restore_erp_backup_atomic)가 연결되지 않아 비원자적 자동 복구를 차단했습니다.",
+      },
+    };
   }
 
   if (!upsertTableRows) {
@@ -757,7 +893,7 @@ export const executeRestorePlan = async ({
     };
   }
 
-  // 2) 순차 테이블 저장 경로 (비원자적 — 부분 실패 시 이미 반영된 테이블 목록을 정확히 반환)
+  // 2) 순차 테이블 저장 경로 (allowNonAtomicFallback=true로 명시 허용된 경우에만 실행)
   const appliedTables: Array<{ table: string; label: string; count: number }> = [];
   for (const entry of plan.tablePlans) {
     const error = await upsertTableRows(entry.spec.table, entry.rows);

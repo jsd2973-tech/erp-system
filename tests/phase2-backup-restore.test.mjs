@@ -315,6 +315,8 @@ test("5. 복구 사전 검증은 중복 ID·제약조건 위반·참조 누락·
   let upsertCalled = 0;
   const blockedExec = await executeRestorePlan({
     plan: invalidPlan,
+    callerIsAdmin: true,
+    allowNonAtomicFallback: true,
     upsertTableRows: async () => {
       upsertCalled += 1;
       return null;
@@ -334,6 +336,8 @@ test("5. 복구 사전 검증은 중복 ID·제약조건 위반·참조 누락·
   assert.equal(validPlan.valid, true);
   const partialExec = await executeRestorePlan({
     plan: validPlan,
+    callerIsAdmin: true,
+    allowNonAtomicFallback: true,
     upsertTableRows: async (table) => (table === "items" ? { message: "rls violation" } : null),
   });
   assert.equal(partialExec.ok, false);
