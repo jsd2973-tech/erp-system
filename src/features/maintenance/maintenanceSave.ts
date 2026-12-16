@@ -140,6 +140,18 @@ export const prepareNewMaintenanceEntry = ({
   };
 };
 
+export const createUploadSessionGuard = () => {
+  let version = 0;
+  return {
+    capture: () => version,
+    invalidate: () => {
+      version += 1;
+      return version;
+    },
+    isCurrent: (capturedVersion: number) => capturedVersion === version,
+  };
+};
+
 export const upsertMaintenanceInList = (list: Maint[], payload: Maint): Maint[] =>
   list.some((item) => item.id === payload.id)
     ? list.map((item) => (item.id === payload.id ? payload : item))

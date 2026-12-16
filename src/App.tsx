@@ -35,13 +35,13 @@ import { usePurchaseReceiptStatus } from "./features/purchase/usePurchaseReceipt
 import { PurchaseEntryView, PurchasePriceHistoryModal } from "./features/purchase/PurchaseEntry";
 import { ItemMasterScreen, MasterDataDialogs, VendorMasterScreen, WarehouseMasterScreen } from "./features/master-data/MasterDataScreens";
 import { nextWarehouseCode } from "./features/master-data/masterDataModel";
-import type { MasterItem as Item, Vendor, Warehouse, WarehouseGroup as Group } from "./features/master-data/masterDataTypes";
+import type { MasterItem as Item, Warehouse, WarehouseGroup as Group } from "./features/master-data/masterDataTypes";
 import { useMasterDataModule } from "./features/master-data/useMasterDataModule";
 import { MaintenanceEntry } from "./features/maintenance/MaintenanceEntry";
 import { EquipmentOverview } from "./features/maintenance/EquipmentOverview";
 import { useEquipmentModule } from "./features/maintenance/useEquipmentModule";
 import { maintenanceEquipmentFields, validateMaintenanceEquipment } from "./features/maintenance/equipmentModel";
-import type { EquipmentBackupData, EquipmentItem } from "./features/maintenance/equipmentTypes";
+import type { EquipmentItem } from "./features/maintenance/equipmentTypes";
 import { PurchaseList, PurchaseStatus, type PurchaseScreensUi } from "./features/purchase/PurchaseScreens";
 import { usePurchaseMaintenanceUi } from "./features/purchase/usePurchaseMaintenanceUi";
 import { buildPurchaseMaintenanceCopyRows } from "./features/purchase/purchaseMaintenanceModel";
@@ -74,11 +74,27 @@ import {
   validateLinkedPurchaseRowsForEdit,
 } from "./features/maintenance/maintenancePurchaseModel";
 import {
+  createUploadSessionGuard,
   executeMaintenanceSave,
   prepareNewMaintenanceEntry,
   upsertMaintenanceInList,
   type PendingSavedMaintenance,
 } from "./features/maintenance/maintenanceSave";
+import {
+  BACKUP_TABLE_SPECS,
+  fetchFullBackupSnapshot,
+} from "./features/backup/backupCatalog";
+import {
+  collectAllAttachmentReferences,
+  computeSafeCleanupCandidates,
+  downloadBackupAttachments,
+} from "./features/backup/backupAttachments";
+import {
+  executeRestorePlan,
+  formatRestorePlanSummary,
+  parseBackupJson,
+  validateAndPlanRestore,
+} from "./features/backup/backupRestore";
 import { completeMaintenanceSchedule } from "./features/maintenance/maintenanceSchedule";
 import { createMaintenanceService } from "./features/maintenance/maintenanceService";
 import { createMaintenancePurchaseLinkService } from "./features/maintenance/maintenancePurchaseLinkService";
@@ -675,30 +691,6 @@ type DeletedRecord = {
   data: any;
   deleted_by?: string;
   deleted_at?: string;
-};
-
-type BackupExport = EquipmentBackupData & {
-  exported_at: string;
-  exported_by: string;
-  record_counts: Record<string, number>;
-  vendors: Vendor[];
-  warehouse_groups: Group[];
-  warehouses: Warehouse[];
-  items: Item[];
-  purchases: Purchase[];
-  maints: Maint[];
-  maintenance_purchase_links: MaintenancePurchaseLink[];
-  card_uses: CardUse[];
-  receipt_photos: ReceiptPhoto[];
-  maintenance_photos: MaintenancePhoto[];
-  maintenance_schedules: MaintenanceSchedule[];
-  vendor_accounts: VendorAccount[];
-  permits: PermitRenewal[];
-  update_notices: UpdateNotice[];
-  site_notices: SiteNotice[];
-  user_permissions: UserPermission[];
-  activity_logs: ActivityLog[];
-  deleted_records: DeletedRecord[];
 };
 
 const KOREA_TIME_ZONE = "Asia/Seoul";
@@ -1389,6 +1381,7 @@ export default function App() {
   const [maintUploading, setMaintUploading] = useState(false);
   const [maintDraftReady, setMaintDraftReady] = useState(false);
   const maintSavingRef = useRef(false);
+  const maintUploadSessionRef = useRef(createUploadSessionGuard());
   const [maintSaveError, setMaintSaveError] = useState("");
   const [maintSearch, setMaintSearch] = useState({ from: "", to: "", warehouse: "", keyword: "" });
   const [showAllMaintSuggestions, setShowAllMaintSuggestions] = useState(false);
@@ -2928,11 +2921,20 @@ export default function App() {
 
 
   const uploadMaintFiles = async (files: FileList | File[]) => {
-    return maintenanceService.uploadAttachments(files, {
+    const uploadSessionVersion = maintUploadSessionRef.current.capture();
+    const uploadedUrls = await maintenanceService.uploadAttachments(files, {
       validateFiles: validateAttachmentFiles,
       compressImage: compressReceiptImage,
       getFileExtension: getUploadFileExtension,
-    }, (fileName, message) => alert(`정비 첨부 업로드 실패 (${fileName}): ${message}`));
+    }, (fileName, message) => {
+      if (maintUploadSessionRef.current.isCurrent(uploadSessionVersion)) {
+        alert(`정비 첨부 업로드 실패 (${fileName}): ${message}`);
+      }
+    });
+    if (!maintUploadSessionRef.current.isCurrent(uploadSessionVersion)) {
+      return [];
+    }
+    return uploadedUrls;
   };
 
 
@@ -4022,6 +4024,7 @@ const purchasePriceHistoryMap = useMemo(
   );
 
   const clearMaintForm = () => {
+    maintUploadSessionRef.current.invalidate();
     setMaintForm({ date: getTodayKey(), warehouse: "", manager: "", title: "", detail: "", cost: "", image_urls: [] });
     setMaintItems([emptyMaintItem()]);
     setMaintPurchaseLinksDraft([]);
@@ -4242,6 +4245,7 @@ const purchasePriceHistoryMap = useMemo(
 
     setMenuTab("maint_new");
     setMaintSaveError("");
+    maintUploadSessionRef.current.invalidate();
     closeMaintPurchaseLinkModal();
     clearMaintDraft();
     setLinkingMaintenancePhotoId("");
@@ -4693,17 +4697,6 @@ const purchasePriceHistoryMap = useMemo(
     await loadDeletedRecords();
   };
 
-  const fetchBackupTable = async (table: string, orderColumn = "id") => {
-    const { data, error } = await fetchAllRows(table, orderColumn, 1000, false);
-
-    if (error) {
-      console.error(`backup ${table} failed`, error);
-      throw new Error(`${table} 전체자료 조회 실패: ${error.message}`);
-    }
-
-    return data || [];
-  };
-
   const downloadTextFile = (fileName: string, content: string, type = "application/json") => {
     const blob = new Blob([content], { type });
     const url = URL.createObjectURL(blob);
@@ -4723,112 +4716,18 @@ const purchasePriceHistoryMap = useMemo(
     setBackupSaving(true);
 
     try {
-      const [
-        backupVendors,
-        backupGroups,
-        backupWarehouses,
-        backupItems,
-        backupPurchases,
-        backupMaints,
-        backupEquipmentItems,
-        backupEquipmentHistory,
-        backupEquipmentSettings,
-        backupMaintenancePurchaseLinks,
-        backupCardUses,
-        backupReceiptPhotos,
-        backupMaintenancePhotos,
-        backupMaintenanceSchedules,
-        backupVendorAccounts,
-        backupPermits,
-        backupUpdateNotices,
-        backupSiteNotices,
-        backupUserPermissions,
-        backupActivityLogs,
-        backupDeletedRecords,
-      ] = await Promise.all([
-        fetchBackupTable("vendors", "code"),
-        fetchBackupTable("warehouse_groups", "code"),
-        fetchBackupTable("warehouses", "code"),
-        fetchBackupTable("items", "code"),
-        fetchBackupTable("purchases", "date"),
-        fetchBackupTable("maints", "date"),
-        fetchBackupTable("maintenance_equipment_items", "sort_order"),
-        fetchBackupTable("maintenance_equipment_history", "source_rank"),
-        fetchBackupTable("maintenance_equipment_settings", "id"),
-        fetchBackupTable("maintenance_purchase_links", "created_at"),
-        fetchBackupTable("card_uses", "date"),
-        fetchBackupTable("receipt_photos", "receipt_date"),
-        fetchBackupTable("maintenance_photos", "maint_date"),
-        fetchBackupTable("maintenance_schedules", "schedule_date"),
-        fetchBackupTable("vendor_accounts", "vendor_name"),
-        fetchBackupTable("permit_renewals", "expiry_date"),
-        fetchBackupTable("update_notices", "notice_date"),
-        fetchBackupTable("site_notices", "notice_date"),
-        fetchBackupTable("user_permissions", "email"),
-        fetchBackupTable("activity_logs", "created_at"),
-        fetchBackupTable("deleted_records", "deleted_at"),
-      ]);
-
-      const backup: BackupExport = {
-        exported_at: new Date().toISOString(),
-        exported_by: userEmail || "",
-        record_counts: {
-          vendors: backupVendors.length,
-          warehouse_groups: backupGroups.length,
-          warehouses: backupWarehouses.length,
-          items: backupItems.length,
-          purchases: backupPurchases.length,
-          maints: backupMaints.length,
-          maintenance_equipment_items: backupEquipmentItems.length,
-          maintenance_equipment_history: backupEquipmentHistory.length,
-          maintenance_equipment_settings: backupEquipmentSettings.length,
-          maintenance_purchase_links: backupMaintenancePurchaseLinks.length,
-          card_uses: backupCardUses.length,
-          receipt_photos: backupReceiptPhotos.length,
-          maintenance_photos: backupMaintenancePhotos.length,
-          maintenance_schedules: backupMaintenanceSchedules.length,
-          vendor_accounts: backupVendorAccounts.length,
-          permit_renewals: backupPermits.length,
-          update_notices: backupUpdateNotices.length,
-          site_notices: backupSiteNotices.length,
-          user_permissions: backupUserPermissions.length,
-          activity_logs: backupActivityLogs.length,
-          deleted_records: backupDeletedRecords.length,
-        },
-        vendors: backupVendors as Vendor[],
-        warehouse_groups: backupGroups as Group[],
-        warehouses: backupWarehouses as Warehouse[],
-        items: backupItems as Item[],
-        purchases: (backupPurchases as any[]).map(toPurchase),
-        maints: backupMaints as Maint[],
-        maintenance_equipment_items: backupEquipmentItems,
-        maintenance_equipment_history: backupEquipmentHistory,
-        maintenance_equipment_settings: backupEquipmentSettings,
-        maintenance_purchase_links: (backupMaintenancePurchaseLinks as any[]).map(toMaintenancePurchaseLink),
-        card_uses: backupCardUses as CardUse[],
-        receipt_photos: backupReceiptPhotos as ReceiptPhoto[],
-        maintenance_photos: backupMaintenancePhotos as MaintenancePhoto[],
-        maintenance_schedules: backupMaintenanceSchedules as MaintenanceSchedule[],
-        vendor_accounts: backupVendorAccounts as VendorAccount[],
-        permits: backupPermits as PermitRenewal[],
-        update_notices: backupUpdateNotices as UpdateNotice[],
-        site_notices: backupSiteNotices as SiteNotice[],
-        user_permissions: backupUserPermissions as UserPermission[],
-        activity_logs: backupActivityLogs as ActivityLog[],
-        deleted_records: backupDeletedRecords as DeletedRecord[],
-      };
-
+      const snapshot = await fetchFullBackupSnapshot(supabase, userEmail || "");
       const fileName = `ERP_전체백업_${getTodayKey()}_${new Date().toTimeString().slice(0, 5).replace(":", "")}.json`;
-      downloadTextFile(fileName, JSON.stringify(backup, null, 2));
+      downloadTextFile(fileName, JSON.stringify(snapshot, null, 2));
 
       await addActivityLog({
         module: "백업",
         action: "전체백업 다운로드",
         target_title: fileName,
-        detail: `구매 ${backup.purchases.length}건 · 정비 ${backup.maints.length}건 · 카드 ${backup.card_uses.length}건 · 휴지통 ${backup.deleted_records.length}건`,
+        detail: `총 ${Object.keys(snapshot.record_counts).length}개 테이블 · 구매 ${snapshot.record_counts.purchases || 0}건 · 정비 ${snapshot.record_counts.maints || 0}건 · 배차 ${snapshot.record_counts.dispatch_orders || 0}건 · 유류 ${snapshot.record_counts.fuel_records || 0}건 · 휴지통 ${snapshot.record_counts.deleted_records || 0}건`,
       });
 
-      showToast("전체 백업 파일을 다운로드했습니다.");
+      showToast(`전체 백업 파일(${Object.keys(snapshot.record_counts).length}개 업무 테이블)을 다운로드했습니다.`);
     } catch (error: any) {
       alert(error?.message || "전체백업 중 오류가 발생했습니다. 백업 파일은 생성하지 않았습니다.");
     } finally {
@@ -8459,21 +8358,7 @@ function BackupPermissionPage({
   purchases,
   maints,
   cardUses,
-  vendors,
-  groups,
-  warehouses,
-  items,
-  permits,
-  vendorAccounts,
-  maintenancePurchaseLinks,
-  receiptPhotos,
-  maintenancePhotos,
   maintenanceSchedules,
-  purchaseDraft,
-  maintenanceDraft,
-  cardDraft,
-  updateNotices,
-  siteNotices,
   userPermissions,
   activityLogs,
   deletedRecords,
@@ -8494,7 +8379,6 @@ function BackupPermissionPage({
   loadDeletedRecords,
   backupSaving,
   exportFullBackup,
-  equipmentBackup,
   equipmentBackupReady,
   equipmentBackupError,
   reloadEquipmentBackup,
@@ -8518,80 +8402,6 @@ function BackupPermissionPage({
     candidateBytes: number;
     checkedAt: string;
   } | null>(null);
-
-  const backupPayload = {
-    backup_version: "taemyung-erp-v1",
-    exported_at: new Date().toISOString(),
-    data: {
-      ...equipmentBackup,
-      purchases,
-      maints,
-      maintenancePurchaseLinks,
-      cardUses,
-      vendors,
-      groups,
-      warehouses,
-      items,
-      permits,
-      vendorAccounts,
-      receiptPhotos,
-      maintenancePhotos,
-      maintenanceSchedules,
-      activeDrafts: {
-        purchase: purchaseDraft,
-        maintenance: maintenanceDraft,
-        card: cardDraft,
-      },
-      updateNotices,
-      siteNotices,
-      userPermissions,
-      activityLogs,
-      deletedRecords,
-    },
-  };
-
-  const collectAttachmentReferences = () => {
-    const attachmentMap = new Map<string, { url: string; references: string[] }>();
-    const visitBackupValue = (value: any, path: string) => {
-      if (typeof value === "string") {
-        const text = value.trim();
-        if (/^https?:\/\//i.test(text) && text.includes("/storage/v1/object/")) {
-          const key = text.replace(/\?erp_file=audio(?:&.*)?$/i, "");
-          const existing = attachmentMap.get(key);
-          if (existing) {
-            if (!existing.references.includes(path)) existing.references.push(path);
-          } else {
-            attachmentMap.set(key, { url: text, references: [path] });
-          }
-        }
-        return;
-      }
-      if (Array.isArray(value)) {
-        value.forEach((item, index) => visitBackupValue(item, `${path}[${index}]`));
-        return;
-      }
-      if (value && typeof value === "object") {
-        Object.entries(value).forEach(([key, item]) => visitBackupValue(item, path ? `${path}.${key}` : key));
-      }
-    };
-
-    visitBackupValue(backupPayload.data, "data");
-    return attachmentMap;
-  };
-
-  const getStorageObjectKey = (url: string) => {
-    try {
-      const pathName = decodeURIComponent(new URL(url).pathname);
-      const markers = ["/storage/v1/object/public/", "/storage/v1/object/sign/", "/storage/v1/object/authenticated/"];
-      for (const marker of markers) {
-        const markerIndex = pathName.indexOf(marker);
-        if (markerIndex >= 0) return pathName.slice(markerIndex + marker.length).replace(/^\/+/, "");
-      }
-    } catch {
-      return "";
-    }
-    return "";
-  };
 
   const formatStorageSize = (bytes: number) => {
     if (!bytes) return "0B";
@@ -8617,23 +8427,25 @@ function BackupPermissionPage({
     anchor.remove();
   };
 
-  const downloadJsonBackup = () => {
-    if (!equipmentBackupReady) return alert(equipmentBackupError || "설비현황 자료를 불러온 후 백업해주세요.");
-    const blob = new Blob([JSON.stringify(backupPayload, null, 2)], { type: "application/json;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `taemyung_erp_backup_${todayText()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const downloadJsonBackup = async () => {
+    if (backupSaving || attachmentBackupBusy) return;
+    try {
+      const snapshot = await fetchFullBackupSnapshot(supabase, "");
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `taemyung_erp_backup_${todayText()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`전체 백업(총 ${Object.keys(snapshot.record_counts).length}개 업무 테이블)을 다운로드했습니다.`);
+    } catch (error: any) {
+      alert(error?.message || "전체 백업 조회 중 오류가 발생했습니다.");
+    }
   };
 
   const downloadBackupWithAttachments = async () => {
-    if (!equipmentBackupReady) return alert(equipmentBackupError || "설비현황 자료를 불러온 후 백업해주세요.");
     if (attachmentBackupBusy || backupSaving) return;
-
-    const attachmentMap = collectAttachmentReferences();
-    const attachments = Array.from(attachmentMap.values());
 
     const picker = (window as any).showDirectoryPicker;
     if (typeof picker !== "function") {
@@ -8641,17 +8453,38 @@ function BackupPermissionPage({
       return;
     }
 
-    if (!confirm(`복구용 JSON과 첨부파일 ${attachments.length}개를 선택한 폴더에 백업할까요?`)) return;
+    setAttachmentBackupBusy(true);
+    setAttachmentBackupProgress("DB 최신 전체자료 조회 중...");
+
+    let snapshot;
+    let attachments;
+    try {
+      snapshot = await fetchFullBackupSnapshot(supabase, "");
+      attachments = Array.from(collectAllAttachmentReferences(snapshot.data).values());
+    } catch (error: any) {
+      setAttachmentBackupBusy(false);
+      setAttachmentBackupProgress("");
+      alert(error?.message || "DB 최신 전체자료 조회에 실패하여 백업을 중단했습니다.");
+      return;
+    }
+
+    const totalTableCount = Object.keys(snapshot.record_counts).length;
+    if (!confirm(`DB 최신 전체자료(${totalTableCount}개 테이블)와 첨부파일 ${attachments.length}개(유류 영수증 포함)를 선택한 폴더에 백업할까요?`)) {
+      setAttachmentBackupBusy(false);
+      setAttachmentBackupProgress("");
+      return;
+    }
 
     let selectedDirectory: any;
     try {
       selectedDirectory = await picker.call(window, { mode: "readwrite", startIn: "downloads" });
     } catch (error: any) {
+      setAttachmentBackupBusy(false);
+      setAttachmentBackupProgress("");
       if (error?.name !== "AbortError") alert(error?.message || "백업 폴더를 열 수 없습니다.");
       return;
     }
 
-    setAttachmentBackupBusy(true);
     setAttachmentBackupProgress("백업 폴더 준비 중...");
 
     try {
@@ -8670,81 +8503,42 @@ function BackupPermissionPage({
       await writeHandle(
         backupDirectory,
         "ERP_전체백업.json",
-        new Blob([JSON.stringify(backupPayload, null, 2)], { type: "application/json;charset=utf-8" })
+        new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json;charset=utf-8" })
       );
 
-      const usedNames = new Set<string>();
-      const manifest: Array<{
-        file_name: string;
-        original_url: string;
-        references: string[];
-        size_bytes: number;
-        status: "saved" | "failed";
-        error?: string;
-      }> = [];
-
-      for (let index = 0; index < attachments.length; index += 1) {
-        const attachment = attachments[index];
-        setAttachmentBackupProgress(`첨부파일 저장 ${index + 1}/${attachments.length}`);
-
-        let originalName = `attachment-${String(index + 1).padStart(4, "0")}`;
-        try {
-          const pathName = new URL(attachment.url).pathname;
-          originalName = decodeURIComponent(pathName.split("/").pop() || originalName);
-        } catch {
-          // Keep the generated fallback filename.
-        }
-
-        originalName = originalName
-          .replace(/[^0-9a-zA-Z가-힣._-]+/g, "_")
-          .replace(/^\.+/, "")
-          .slice(0, 150) || `attachment-${String(index + 1).padStart(4, "0")}`;
-
-        let fileName = originalName;
-        let duplicateIndex = 2;
-        while (usedNames.has(fileName.toLowerCase())) {
-          const dotIndex = originalName.lastIndexOf(".");
-          const base = dotIndex > 0 ? originalName.slice(0, dotIndex) : originalName;
-          const ext = dotIndex > 0 ? originalName.slice(dotIndex) : "";
-          fileName = `${base}-${duplicateIndex}${ext}`;
-          duplicateIndex += 1;
-        }
-        usedNames.add(fileName.toLowerCase());
-
-        try {
-          const response = await fetch(attachment.url);
+      const downloadResult = await downloadBackupAttachments({
+        attachments,
+        fetchPublicBlob: async (url) => {
+          const response = await fetch(url);
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const blob = await response.blob();
-          await writeHandle(attachmentDirectory, fileName, blob);
-          manifest.push({
-            file_name: `attachments/${fileName}`,
-            original_url: attachment.url,
-            references: attachment.references,
-            size_bytes: blob.size,
-            status: "saved",
-          });
-        } catch (error: any) {
-          manifest.push({
-            file_name: `attachments/${fileName}`,
-            original_url: attachment.url,
-            references: attachment.references,
-            size_bytes: 0,
-            status: "failed",
-            error: error?.message || "다운로드 실패",
-          });
-        }
-      }
+          return response.blob();
+        },
+        downloadPrivateBlob: async (bucket, path) => {
+          const { data, error } = await supabase.storage.from(bucket).download(path);
+          if (error || !data) throw new Error(error?.message || "비공개 스토리지 다운로드 실패");
+          return data;
+        },
+        writeFile: (fileName, blob) => writeHandle(attachmentDirectory, fileName, blob),
+        onProgress: (current, total) => setAttachmentBackupProgress(`첨부파일 저장 ${current}/${total}`),
+      });
 
-      const savedCount = manifest.filter((item) => item.status === "saved").length;
-      const failedCount = manifest.length - savedCount;
-      const totalSize = manifest.reduce((sum, item) => sum + item.size_bytes, 0);
       const manifestPayload = {
-        exported_at: new Date().toISOString(),
-        attachment_count: manifest.length,
-        saved_count: savedCount,
-        failed_count: failedCount,
-        total_size_bytes: totalSize,
-        files: manifest,
+        exported_at: snapshot.exported_at,
+        backup_version: snapshot.backup_version,
+        record_counts: snapshot.record_counts,
+        excluded_tables: snapshot.excluded_tables,
+        attachment_count: downloadResult.manifest.length,
+        saved_count: downloadResult.savedCount,
+        failed_count: downloadResult.failedCount,
+        total_size_bytes: downloadResult.totalSizeBytes,
+        failed_files: downloadResult.failedFiles.map((entry) => ({
+          file_name: entry.file_name,
+          bucket: entry.bucket,
+          storage_path: entry.storage_path,
+          original_url: entry.original_url,
+          error: entry.error || "다운로드 실패",
+        })),
+        files: downloadResult.manifest,
       };
 
       await writeHandle(
@@ -8753,10 +8547,15 @@ function BackupPermissionPage({
         new Blob([JSON.stringify(manifestPayload, null, 2)], { type: "application/json;charset=utf-8" })
       );
 
-      if (failedCount) {
-        alert(`첨부 포함 백업이 완료됐지만 ${failedCount}개 파일은 저장하지 못했습니다. 백업 폴더의 첨부파일_목록.json을 확인하세요.`);
+      if (downloadResult.failedCount) {
+        const failureLines = downloadResult.failedFiles
+          .slice(0, 8)
+          .map((item) => `- ${item.file_name} (${item.bucket || "url"}): ${item.error || "실패"}`)
+          .join("\n");
+        const moreText = downloadResult.failedCount > 8 ? `\n...외 ${downloadResult.failedCount - 8}건` : "";
+        alert(`첨부 포함 백업 완료(성공 ${downloadResult.savedCount}개 · 실패 ${downloadResult.failedCount}개).\n실패 내역은 첨부파일_목록.json에도 기록되었습니다.\n\n${failureLines}${moreText}`);
       } else {
-        showToast(`첨부파일 ${savedCount}개를 포함해 백업했습니다.`);
+        showToast(`DB 최신 전체자료와 첨부파일 ${downloadResult.savedCount}개를 포함해 백업했습니다.`);
       }
     } catch (error: any) {
       alert(error?.message || "첨부 포함 백업 중 오류가 발생했습니다.");
@@ -8773,16 +8572,10 @@ function BackupPermissionPage({
     setStorageCleanupSummary(null);
 
     try {
-      const referencedKeys = new Set(
-        Array.from(collectAttachmentReferences().values())
-          .map((item) => getStorageObjectKey(item.url))
-          .filter(Boolean)
-      );
+      // 메모리 상태 대신 최신 전체 DB(활성 + 과거 + 휴지통 + 유류)를 직접 조회하여 참조 누락을 방지한다.
+      const freshSnapshot = await fetchFullBackupSnapshot(supabase, "");
       const buckets = ["receipts", "purchase-photos", "maintenance-photos"];
-      const cutoffTime = Date.now() - 7 * 24 * 60 * 60 * 1000;
-      const candidates: Array<{ bucket: string; path: string; size: number; createdAt: string }> = [];
-      let scanned = 0;
-      let referenced = 0;
+      const storageObjects: Array<{ bucket: string; path: string; size: number; createdAt: string }> = [];
 
       for (const bucket of buckets) {
         let offset = 0;
@@ -8795,25 +8588,12 @@ function BackupPermissionPage({
           if (error) throw new Error(`${bucket} 저장소 검사 실패: ${error.message}`);
 
           const objects = (data || []).filter((item: any) => item?.name && item.name !== ".emptyFolderPlaceholder");
-          scanned += objects.length;
-
           objects.forEach((item: any) => {
-            const path = String(item.name || "");
-            const objectKey = `${bucket}/${path}`;
-            if (referencedKeys.has(objectKey)) {
-              referenced += 1;
-              return;
-            }
-
-            const createdAt = String(item.created_at || item.updated_at || "");
-            const createdTime = createdAt ? new Date(createdAt).getTime() : Number.NaN;
-            if (!Number.isFinite(createdTime) || createdTime > cutoffTime) return;
-
-            candidates.push({
+            storageObjects.push({
               bucket,
-              path,
+              path: String(item.name || ""),
               size: Number(item.metadata?.size || 0),
-              createdAt,
+              createdAt: String(item.created_at || item.updated_at || ""),
             });
           });
 
@@ -8822,16 +8602,20 @@ function BackupPermissionPage({
         }
       }
 
-      const candidateBytes = candidates.reduce((sum, item) => sum + item.size, 0);
-      setStorageCleanupCandidates(candidates);
+      const cleanupResult = computeSafeCleanupCandidates({
+        storageObjects,
+        snapshotData: freshSnapshot.data,
+      });
+
+      setStorageCleanupCandidates(cleanupResult.candidates);
       setStorageCleanupSummary({
-        scanned,
-        referenced,
-        candidateBytes,
+        scanned: cleanupResult.scanned,
+        referenced: cleanupResult.referenced,
+        candidateBytes: cleanupResult.candidateBytes,
         checkedAt: new Date().toISOString(),
       });
 
-      if (!candidates.length) showToast("정리할 미사용 첨부파일이 없습니다.");
+      if (!cleanupResult.candidates.length) showToast("정리할 미사용 첨부파일이 없습니다.");
     } catch (error: any) {
       alert(error?.message || "미사용 첨부파일 검사 중 오류가 발생했습니다.");
     } finally {
@@ -8842,24 +8626,27 @@ function BackupPermissionPage({
   const deleteUnusedAttachments = async () => {
     if (storageCleanupBusy || !storageCleanupCandidates.length) return;
 
-    const referencedKeys = new Set(
-      Array.from(collectAttachmentReferences().values())
-        .map((item) => getStorageObjectKey(item.url))
-        .filter(Boolean)
-    );
-    const safeCandidates = storageCleanupCandidates.filter((item) => !referencedKeys.has(`${item.bucket}/${item.path}`));
-    const totalBytes = safeCandidates.reduce((sum, item) => sum + item.size, 0);
-
-    if (!safeCandidates.length) {
-      setStorageCleanupCandidates([]);
-      showToast("현재 자료에서 다시 사용 중인 파일은 삭제하지 않았습니다.");
-      return;
-    }
-
-    if (!confirm(`7일 이상 사용되지 않은 첨부파일 ${safeCandidates.length}개(${formatStorageSize(totalBytes)})를 완전히 삭제할까요? 이 작업은 되돌릴 수 없습니다.`)) return;
-
     setStorageCleanupBusy(true);
     try {
+      // 삭제 직전에도 DB 전체 스냅샷을 재조회해 휴지통·과거·현재 사용 중인 파일과 불확실한 파일을 보호한다.
+      const freshSnapshot = await fetchFullBackupSnapshot(supabase, "");
+      const rechecked = computeSafeCleanupCandidates({
+        storageObjects: storageCleanupCandidates,
+        snapshotData: freshSnapshot.data,
+      });
+      const safeCandidates = rechecked.candidates;
+      const totalBytes = safeCandidates.reduce((sum, item) => sum + item.size, 0);
+
+      if (!safeCandidates.length) {
+        setStorageCleanupCandidates([]);
+        showToast("현재 자료 또는 휴지통에서 참조 중인 파일은 보호되어 삭제하지 않았습니다.");
+        return;
+      }
+
+      if (!confirm(`7일 이상 사용되지 않은 첨부파일 ${safeCandidates.length}개(${formatStorageSize(totalBytes)})를 완전히 삭제할까요? 이 작업은 되돌릴 수 없습니다.`)) {
+        return;
+      }
+
       const failed: typeof safeCandidates = [];
       let deletedCount = 0;
       const buckets = Array.from(new Set(safeCandidates.map((item) => item.bucket)));
@@ -8895,69 +8682,67 @@ function BackupPermissionPage({
 
   const restoreJsonBackup = async () => {
     if (!restoreFile) return alert("복구할 JSON 백업 파일을 선택하세요.");
-    if (!confirm("선택한 백업 파일로 복구합니다. 같은 id 데이터는 덮어씁니다. 진행할까요?")) return;
+    if (restoreBusy) return;
 
     setRestoreBusy(true);
 
     try {
       const raw = await restoreFile.text();
-      const parsed = JSON.parse(raw);
-      const data = parsed.data || parsed;
+      const parsed = parseBackupJson(raw);
+      if (!parsed.ok) {
+        alert(parsed.error);
+        return;
+      }
 
-      const restoreMap: Array<[string, any[] | undefined]> = [
-        ["vendors", data.vendors],
-        ["warehouse_groups", data.warehouse_groups || data.groups],
-        ["warehouses", data.warehouses],
-        ["items", data.items],
-        ["maintenance_equipment_items", data.maintenance_equipment_items],
-        ["maintenance_equipment_history", data.maintenance_equipment_history],
-        ["maintenance_equipment_settings", data.maintenance_equipment_settings],
-        ["purchases", data.purchases],
-        ["maints", data.maints],
-        ["maintenance_purchase_links", data.maintenance_purchase_links || data.maintenancePurchaseLinks],
-        ["card_uses", data.card_uses || data.cardUses],
-        ["permit_renewals", data.permits],
-        ["vendor_accounts", data.vendor_accounts || data.vendorAccounts],
-        ["receipt_photos", data.receipt_photos || data.receiptPhotos],
-        ["maintenance_photos", data.maintenance_photos || data.maintenancePhotos],
-        ["maintenance_schedules", data.maintenance_schedules || data.maintenanceSchedules],
-        ["update_notices", data.update_notices || data.updateNotices],
-        ["site_notices", data.site_notices || data.siteNotices],
-        ["user_permissions", data.user_permissions || data.userPermissions],
-        ["activity_logs", data.activity_logs || data.activityLogs],
-        ["deleted_records", data.deleted_records || data.deletedRecords],
-      ];
+      // 복구 전 현재 DB 최신 상태를 조회하여 예상 변경 건수 및 참조 무결성·연결 수량을 사전 검증한다.
+      const currentSnapshot = await fetchFullBackupSnapshot(supabase, "");
+      const existingIdsByTable: Record<string, Set<string>> = {};
+      for (const spec of BACKUP_TABLE_SPECS) {
+        const rows = (currentSnapshot.data[spec.table] || currentSnapshot.data[spec.exportKey] || []) as Array<Record<string, unknown>>;
+        existingIdsByTable[spec.table] = new Set(rows.map((r) => String(r[spec.primaryKey] || "")).filter(Boolean));
+      }
+      const existingPurchasesList = ((currentSnapshot.data.purchases || []) as unknown[]).map(toPurchase);
+      const existingMaintIds = existingIdsByTable.maints || new Set<string>();
 
-      for (const [table, rows] of restoreMap) {
-        if (!Array.isArray(rows) || !rows.length) continue;
-        const normalizedRows = table === "purchases"
-          ? rows.map((row) => fromPurchase(toPurchase(row)))
-          : table === "maintenance_purchase_links"
-            ? rows.map((row) => ({
-              id: row.id,
-              maintenance_id: row.maintenance_id,
-              maintenance_row_id: row.maintenance_row_id,
-              purchase_id: row.purchase_id,
-              purchase_row_id: row.purchase_row_id,
-              item_name: row.item_name,
-              spec: row.spec,
-              used_qty: row.used_qty,
-              unit_price_snapshot: row.unit_price_snapshot,
-              purchase_date_snapshot: row.purchase_date_snapshot,
-              vendor_snapshot: row.vendor_snapshot,
-              maintenance_date_snapshot: row.maintenance_date_snapshot,
-              maintenance_equipment_snapshot: row.maintenance_equipment_snapshot,
-              maintenance_title_snapshot: row.maintenance_title_snapshot,
-              created_by: row.created_by,
-              created_at: row.created_at,
-            }))
-          : rows;
-        const error = await upsertInChunks(table, normalizedRows, 500);
-        if (error) throw new Error(`${table} 복구 실패: ${error.message}`);
+      const plan = validateAndPlanRestore({
+        parsedTables: parsed.tables,
+        existingIdsByTable,
+        existingPurchases: existingPurchasesList,
+        existingMaintIds,
+      });
+
+      if (!plan.valid) {
+        const errorLines = plan.errors
+          .slice(0, 10)
+          .map((issue) => `- [${issue.table}] ${issue.message}`)
+          .join("\n");
+        const more = plan.errors.length > 10 ? `\n...외 ${plan.errors.length - 10}건` : "";
+        alert(`백업 파일 사전 검증에 실패하여 복구를 중단했습니다(DB 변경 없음).\n\n${errorLines}${more}`);
+        return;
+      }
+
+      const summary = formatRestorePlanSummary(plan);
+      if (!confirm(`사전 검증을 통과했습니다. 아래 내용으로 복구를 진행할까요?\n\n${summary}`)) {
+        return;
+      }
+
+      const execution = await executeRestorePlan({
+        plan,
+        upsertTableRows: (table, rows) => upsertInChunks(table, rows, 500),
+      });
+
+      if (!execution.ok) {
+        const appliedSummary = execution.appliedTables.length
+          ? `\n\n이미 반영된 테이블(${execution.appliedTables.length}개): ${execution.appliedTables.map((t) => `${t.label}(${t.count}건)`).join(", ")}`
+          : "\n\n아직 DB에 반영된 테이블은 없습니다.";
+        throw new Error(
+          `${execution.failedTable?.label || execution.failedTable?.table} 복구 실패: ${execution.failedTable?.error}${appliedSummary}`,
+        );
       }
 
       await Promise.all([
         loadAll(),
+        reloadEquipmentBackup(),
         loadPermits(),
         loadVendorAccounts(),
         loadReceiptPhotos(),
@@ -8970,7 +8755,7 @@ function BackupPermissionPage({
         loadDeletedRecords(),
       ]);
 
-      showToast("백업 복구가 완료되었습니다.");
+      showToast(`백업 복구가 완료되었습니다(${plan.tablePlans.length}개 테이블 · 총 ${plan.totalRows}건).`);
       setRestoreFile(null);
     } catch (error: any) {
       alert(error?.message || "백업 복구 중 오류가 발생했습니다.");
