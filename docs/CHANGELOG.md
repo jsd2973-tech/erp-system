@@ -6,6 +6,12 @@
 
 ## 1. 주요 운영 반영 및 개발 이력 (최신순)
 
+### [2026-12-17] 공동 인수인계 문서 작성 및 교차 검수
+
+- Antigravity가 작성한 `33d79b8`을 Codex가 기능 기준 `6fb9ac8` 및 운영 점검 기록과 대조했다.
+- 중복 저장 방지 테이블과 기본키를 정정하고, 운영·테스트 권한 차이와 수동 백업의 한계, 정기 검수 절차를 기록했다.
+- 문서 전용 변경이다. 앱 코드·DB·환경변수 변경 없음. PR #120의 테스트 결과와 문서 검수 결과를 구분한다.
+
 ### [2026-12-17] PR #120 운영 배포 완료 — 1~5차 안정화·백업·DB 무결성·원자적 RPC 통합
 - **PR / 커밋 SHA**: PR #120 / `6fb9ac8945d4e2a3254f4ad1632cf293fb822936`
 - **담당 AI**: GPT (총괄·추가 보완·운영 DB 반영·E2E 검증), Antigravity (1~5차 구현·단위/로컬 PG16 검증)
@@ -13,7 +19,7 @@
 - **운영 DB 적용 내역**:
   - `purchases.row_version`, `maints.row_version` 추가
   - `save_purchase_safe`, `save_maintenance_with_links`, `replace_maintenance_purchase_links`, `move_record_to_trash_atomic`, `restore_deleted_record_atomic`, `restore_erp_backup_atomic` 적용
-  - `private.erp_request_idempotency`, `private.erp_check_idempotency`, `private.erp_store_idempotency`, `private.erp_restore_author_exists` 적용
+  - `private.erp_save_idempotency`, `private.erp_check_idempotency`, `private.erp_store_idempotency`, `private.erp_restore_author_exists` 적용
   - 구매·정비 수량 검증 및 동시성 보호 트리거, 백업 복구 시 배차 푸시 억제, `save_dispatch_order` `anon` 권한 차단 적용
   - 2026-10-02 V-BELT·물품운반 정비 연결 ID 불일치 2건 복구 완료 (운영 기준: 구매 2,295건, 정비 104건, 연결 77건, 오류 **0건**)
 - **최종 검증 결과**:

@@ -12,7 +12,7 @@
 |---|---|
 | **저장소** | `jsd2973-tech/erp-system` |
 | **운영 기준 브랜치** | `main` |
-| **운영 배포 커밋 SHA** | `6fb9ac8945d4e2a3254f4ad1632cf293fb822936` (PR #120) |
+| **PR #120 기능 배포 커밋 SHA** | `6fb9ac8945d4e2a3254f4ad1632cf293fb822936` (PR #120) |
 | **운영 접속 주소** | `https://taemyung-erp.vercel.app` |
 | **Vercel Production 기능 플래그** | `VITE_ENABLE_ATOMIC_ERP=true` (**활성 운영 중**) |
 | **운영 데이터 정합성 (2026-12-17 기준)** | 구매 2,295건 · 정비 104건 · 구매·정비 연결 77건 · **정비 연결 오류 0건** |
@@ -42,7 +42,7 @@
 
 - 컬럼: `purchases.row_version`, `maints.row_version`
 - RPC: `save_purchase_safe`, `save_maintenance_with_links`, `replace_maintenance_purchase_links`, `move_record_to_trash_atomic`, `restore_deleted_record_atomic`, `restore_erp_backup_atomic`
-- 내부 헬퍼·테이블: `private.erp_request_idempotency`, `private.erp_check_idempotency`, `private.erp_store_idempotency`, `private.erp_restore_author_exists`
+- 내부 헬퍼·테이블: `private.erp_save_idempotency`, `private.erp_check_idempotency`, `private.erp_store_idempotency`, `private.erp_restore_author_exists`
 - 트리거·권한: 구매·정비 수량 검증 및 동시성 보호 트리거, 백업 복구 시 배차 푸시 알림 억제(`app.erp_restore_in_progress`), `save_dispatch_order` `anon` 권한 제거
 
 > **경고**: `supabase/review/` 내 `phase3_*` 및 `restore_erp_backup_atomic_review.sql`을 운영 DB에 다시 실행하지 마세요.
@@ -52,7 +52,8 @@
 ## 4. 현재 진행 중인 작업 · 미완료 작업 · 다음 권장 작업
 
 ### 현재 진행 중인 작업
-- `docs/erp-shared-handover` 브랜치: 다중 AI 공동 개발용 영구 인수인계 문서 세트 작성 (`AGENTS.md`, `docs/*.md`, `README.md` 상단 링크) — 코드/DB 변경 없음
+- 공동 문서 작성 및 검수 완료. 최신 브랜치와 병합 상태는 GitHub에서 확인한다. 문서 변경으로 배포 SHA가 바뀔 수 있으므로 기능 기준과 현재 배포를 구분한다.
+- **복구 주의** — 12월 17일 수동 백업은 정비 연결 2건 수정 전 자료다. [백업 범위와 복구 절차](./DEPLOYMENT_GUIDE.md#manual-backup)를 확인한다. 다음 백업은 수정 후 데이터와 첨부 원본을 포함하고, 격리 환경에서 복원 검증할 것.
 
 ### 미완료 작업 / 다음 권장 작업 (상세는 `docs/KNOWN_ISSUES.md` 참조)
 1. **[P0 보안·권한]** `api/g2b.ts` 및 `api/lh.ts`에 Supabase JWT 인증·타임아웃 추가, `dispatch_push` 수신 대상 권한 필터 복구, 설비 현황 RLS 헬퍼(`erp_can_read/manage_maintenance_equipment`) Fail-Open 제거
@@ -85,7 +86,7 @@
 
 | 브랜치 | 담당 | 상태 | 주요 수정 파일 | 비고 |
 |---|---|---|---|---|
-| `main` (`6fb9ac8`) | 공통 기준선 | **운영 배포 중** | — | PR #120 병합 완료, 직접 수정 금지 |
-| `docs/erp-shared-handover` | Antigravity | 작업 완료(검토 대기) | `AGENTS.md`, `README.md`, `docs/*.md` | 문서 전용, 코드·DB 무변경 |
+| `main` (기능 기준 `6fb9ac8`) | 공통 기준선 | **PR #120 반영 완료** | — | PR #120 병합 완료, 직접 수정 금지 |
+| `docs/erp-shared-handover` | Antigravity · Codex | 문서 작성 및 교차 검수 완료 | `AGENTS.md`, `README.md`, `docs/*.md` | 문서 전용, 코드·DB 무변경 |
 
 > 새 작업을 시작하는 AI는 작업 시작 시 이 표에 자신의 브랜치·담당·수정 예정 파일을 기록하고, PR 병합 완료 시 정리합니다.

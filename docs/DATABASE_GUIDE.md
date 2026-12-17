@@ -48,7 +48,7 @@
 | 33 | `dispatch_trip_locations` | 배차 | `id` | `captured_at`, `id` | 운행 단계별 GPS 위치 기록 |
 | 34 | `dispatch_trip_corrections` | 배차 | `id` | **`corrected_at`**, `id` | 관리자 운행 정정 이력 (**`created_at` 아님 주의**) |
 
-> **백업 제외 테이블(보안·인증·세션)**: `dispatch_push_config`(VAPID 개인키 포함), `dispatch_push_devices`(구독 엔드포인트), `dispatch_push_notices`, `dispatch_push_deliveries`, `dispatch_push_preferences`, `dispatch_admin_users`, `private.erp_request_idempotency`는 인증키·세션·내부 제어 데이터이므로 일반 백업에서 의도적으로 제외됩니다.
+> **백업 제외 테이블(보안·인증·세션)**: `dispatch_push_config`(VAPID 개인키 포함), `dispatch_push_devices`(구독 엔드포인트), `dispatch_push_notices`, `dispatch_push_deliveries`, `dispatch_push_preferences`, `dispatch_admin_users`, `private.erp_save_idempotency`는 인증키·세션·내부 제어 데이터이므로 일반 백업에서 의도적으로 제외됩니다.
 
 ---
 
@@ -110,7 +110,7 @@ erDiagram
 - `fuel_records`: `source_fingerprint` UNIQUE
 - `fuel_master_options`: `(category, name)` UNIQUE
 - `dispatch_vehicles`: 차량번호 UNIQUE
-- `private.erp_request_idempotency`: `(request_id, operation)` PK — 동일 요청 재전송 멱등성 보장
+- `private.erp_save_idempotency`: `request_id` 단일 기본키 — 동일 요청 재전송 멱등성 보장
 
 ---
 
@@ -195,6 +195,13 @@ sequenceDiagram
 | 용도 | 실제 회사 운영 데이터 (구매 2,295건, 정비 104건, 연결 77건 기준) | GitHub Actions Playwright E2E 및 로컬 동시성 테스트 |
 | 접근 규칙 | **AI 직접 접속·조회·수정·삭제 절대 금지** | 전용 테스트 계정·격리 환경에서만 테스트 실행 |
 | 데이터 보존 | 실제 업무 데이터 영구 보존 | E2E 픽스처 생성 후 자동 정리 |
+
+### 권한 차이와 검증 범위 (2026-12-17)
+
+- 운영의 `purchases`, `maints`, `deleted_records`에는 로그인 여부와 `private.erp_is_approved()`를 확인하는 제한형 정책이 함께 있다. 승인 함수는 지정된 관리자 또는 등록된 직원인지 확인한다.
+- 테스트 프로젝트의 같은 테이블은 승인 함수 중심의 허용형 정책을 사용한다. 테스트 승인 함수는 권한 목록 등록을 확인한다. 추가한 도면·인허가·계좌·사진·일정·공지 테이블 8개는 승인된 테스트 관리자에게만 열었다. 로컬 PG16의 모의 정책도 운영과 구별한다.
+- 배포 전 각 역할의 조회·등록·수정·삭제·복구를 구분해 확인한다. 테스트 관리자와 기사 계정의 성공만으로 사무실·현장·배차관리자 권한을 판정하지 않는다. 운영 정책을 테스트 편의에 맞춰 완화하지 않는다.
+- `private.erp_save_idempotency`는 요청 ID로 이전 응답을 찾는다. 호출자, 대상 테이블과 레코드, 요청 내용의 해시를 대조한다. `operation`은 기본키에 포함되지 않는다.
 
 ### 이미 운영 DB에 적용 완료된 SQL 목록 (**중복 실행 금지**)
 1. `supabase/review/phase3_01_purchase_maintenance_integrity_review.sql`
