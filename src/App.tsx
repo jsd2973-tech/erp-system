@@ -1590,13 +1590,36 @@ export default function App() {
     setPhotoViewer({ urls: imageUrls, index: safeIndex, title });
   };
 
+  const pdfObjectUrlRef = useRef("");
+
+  const revokePdfObjectUrl = () => {
+    if (pdfObjectUrlRef.current) {
+      URL.revokeObjectURL(pdfObjectUrlRef.current);
+      pdfObjectUrlRef.current = "";
+    }
+  };
+
+  useEffect(() => () => {
+    revokePdfObjectUrl();
+  }, []);
+
   const openPdfViewer = (url: string, title = "PDF 보기") => {
     if (!url) return;
     setPdfViewer({ url, title });
   };
 
+  const openLocalPdfFile = (file: File, title = "PDF 보기") => {
+    revokePdfObjectUrl();
+    const url = URL.createObjectURL(file);
+    pdfObjectUrlRef.current = url;
+    openPdfViewer(url, title);
+  };
+
   const closePhotoViewer = () => setPhotoViewer(null);
-  const closePdfViewer = () => setPdfViewer(null);
+  const closePdfViewer = () => {
+    revokePdfObjectUrl();
+    setPdfViewer(null);
+  };
 
   const movePhotoViewer = (direction: number) => {
     setPhotoViewer((prev) => {
@@ -2151,7 +2174,10 @@ export default function App() {
   };
 
 
+  const loadAllGenerationRef = useRef(0);
+
   const loadAll = async () => {
+    const requestGeneration = ++loadAllGenerationRef.current;
     const receiptLoadRevision = purchaseReceipt.getLoadRevision();
     const [masterRes, pRes, mRes, cRes, mplRes] = await Promise.all([
       masterData.fetchMasterData(),
@@ -2160,6 +2186,8 @@ export default function App() {
       cardService.fetchCardUses(),
       purchaseService.fetchMaintenancePurchaseLinks(),
     ]);
+
+    if (requestGeneration !== loadAllGenerationRef.current) return;
 
     if (masterRes.vendors.error || masterRes.groups.error || masterRes.warehouses.error || masterRes.items.error || pRes.error || mRes.error || cRes.error || mplRes.error) {
       console.error(masterRes.vendors.error || masterRes.groups.error || masterRes.warehouses.error || masterRes.items.error || pRes.error || mRes.error || cRes.error || mplRes.error);
@@ -6146,21 +6174,18 @@ const purchasePriceHistoryMap = useMemo(
 
                 {!!maintenancePhotoFiles.filter((file) => file.type === "application/pdf").length && (
                   <div className="upload-pdf-list">
-                    {maintenancePhotoFiles.filter((file) => file.type === "application/pdf").map((file, idx) => {
-                      const url = URL.createObjectURL(file);
-                      return (
+                    {maintenancePhotoFiles.filter((file) => file.type === "application/pdf").map((file, idx) => (
                         <button
                           type="button"
                           key={`${file.name}-${idx}`}
                           className="upload-pdf-chip"
-                          onClick={() => openPdfViewer(url, file.name || "정비 PDF")}
+                          onClick={() => openLocalPdfFile(file, file.name || "정비 PDF")}
                         >
                           <span>PDF</span>
                           <b>{file.name || `정비 PDF ${idx + 1}`}</b>
                           <em>보기</em>
                         </button>
-                      );
-                    })}
+                    ))}
                   </div>
                 )}
 
@@ -6376,21 +6401,18 @@ const purchasePriceHistoryMap = useMemo(
 
                 {!!receiptPhotoFiles.filter((file) => file.type === "application/pdf").length && (
                   <div className="upload-pdf-list">
-                    {receiptPhotoFiles.filter((file) => file.type === "application/pdf").map((file, idx) => {
-                      const url = URL.createObjectURL(file);
-                      return (
+                    {receiptPhotoFiles.filter((file) => file.type === "application/pdf").map((file, idx) => (
                         <button
                           type="button"
                           key={`${file.name}-${idx}`}
                           className="upload-pdf-chip"
-                          onClick={() => openPdfViewer(url, file.name || "입고 PDF")}
+                          onClick={() => openLocalPdfFile(file, file.name || "입고 PDF")}
                         >
                           <span>PDF</span>
                           <b>{file.name || `입고 PDF ${idx + 1}`}</b>
                           <em>보기</em>
                         </button>
-                      );
-                    })}
+                    ))}
                   </div>
                 )}
 

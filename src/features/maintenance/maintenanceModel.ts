@@ -45,6 +45,14 @@ export const createEmptyMaintItem = (id: string): MaintItem => ({
   total: 0,
 });
 
+const parseMaintNumeric = (value: unknown): number => {
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  const cleaned = String(value ?? "").replace(/,/g, "").trim();
+  if (!cleaned) return 0;
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
 export const updateMaintenanceItem = (
   currentItems: MaintItem[],
   index: number,
@@ -63,22 +71,22 @@ export const updateMaintenanceItem = (
   }
 
   if (["item", "qty", "price"].includes(key)) {
-    const qty = Number(next[index].qty || 0);
-    const price = Number(next[index].price || 0);
+    const qty = parseMaintNumeric(next[index].qty);
+    const price = parseMaintNumeric(next[index].price);
     next[index].supply = qty * price;
     next[index].vat = Math.round(next[index].supply * 0.1);
     next[index].total = next[index].supply + next[index].vat;
   }
 
   if (key === "supply") {
-    next[index].supply = Number(value || 0);
+    next[index].supply = parseMaintNumeric(value);
     next[index].vat = Math.round(next[index].supply * 0.1);
     next[index].total = next[index].supply + next[index].vat;
   }
 
   if (key === "vat") {
-    next[index].vat = Number(value || 0);
-    next[index].total = Number(next[index].supply || 0) + next[index].vat;
+    next[index].vat = parseMaintNumeric(value);
+    next[index].total = parseMaintNumeric(next[index].supply) + next[index].vat;
   }
 
   return next;
@@ -307,11 +315,15 @@ export const buildMaintenanceTemplateData = (
   const copiedItems = (record.items || [])
     .filter((row) => row.item || row.spec || row.qty || row.price || row.supply || row.vat || row.total)
     .map((row) => {
-      const qty = Number(row.qty || 0);
-      const price = Number(row.price || 0);
-      const supply = Number(row.supply || qty * price || 0);
-      const vat = Number(row.vat || Math.round(supply * 0.1) || 0);
-      const total = Number(row.total || supply + vat || 0);
+      const qty = parseMaintNumeric(row.qty);
+      const price = parseMaintNumeric(row.price);
+      const storedSupply = parseMaintNumeric(row.supply);
+      const storedVat = parseMaintNumeric(row.vat);
+      const storedTotal = parseMaintNumeric(row.total);
+      const supply = storedSupply > 0 ? storedSupply : qty * price;
+      const explicitZeroVat = storedSupply > 0 && storedVat === 0 && storedTotal === storedSupply;
+      const vat = explicitZeroVat ? 0 : (storedVat > 0 ? storedVat : Math.round(supply * 0.1));
+      const total = storedTotal > 0 ? storedTotal : supply + vat;
       return { ...row, id: createId(), qty: row.qty || "", price: row.price || "", supply, vat, total };
     });
   const items = copiedItems.length ? copiedItems : [createEmptyMaintItem(createId())];

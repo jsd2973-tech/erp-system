@@ -552,7 +552,8 @@ export const useMasterDataModule = ({
     if (duplicateCode) return alert("이미 사용 중인 품목코드입니다.");
 
     const existing = editingItemId ? latestItems.find((item) => item.id === editingItemId) : undefined;
-    const payload: MasterItem = { id: existing?.id || createId(), ...itemForm, code, name, price: Number(itemForm.price || 0) };
+    const parsedItemPrice = Number(String(itemForm.price ?? "").replace(/,/g, "").trim());
+    const payload: MasterItem = { id: existing?.id || createId(), ...itemForm, code, name, price: Number.isFinite(parsedItemPrice) ? parsedItemPrice : 0 };
     const { error } = await service.upsertItem(payload);
     if (error) return alert(`저장 실패: ${error.message}`);
     const next = existing ? latestItems.map((item) => (item.id === existing.id ? payload : item)) : [...latestItems, payload];

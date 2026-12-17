@@ -210,7 +210,8 @@ export const useCardModule = ({
     if (editingCardUseId && !canEditDeleteRecords) return window.alert("수정은 관리자만 가능합니다.");
     if (!canCreateRecords) return window.alert("등록 권한이 없습니다.");
     const cardDate = cardForm.date || todayKey();
-    if (!cardForm.place || !Number(cardForm.amount || 0)) {
+    const parsedAmount = Math.round(Number(String(cardForm.amount ?? "").replace(/,/g, "").trim()));
+    if (!String(cardForm.place || "").trim() || !Number.isFinite(parsedAmount) || parsedAmount === 0) {
       return window.alert("사용일자, 사용처, 금액을 확인하세요.");
     }
     cardSavingRef.current = true;
@@ -222,8 +223,8 @@ export const useCardModule = ({
         id: editingCardUseId || createId(),
         date: cardDate,
         user_name: cardForm.user_name,
-        place: cardForm.place,
-        amount: Number(cardForm.amount || 0),
+        place: String(cardForm.place || "").trim(),
+        amount: parsedAmount,
         memo: cardForm.memo,
         image_url: (cardForm.image_urls || [])[0] || cardForm.image_url,
         image_urls: cardForm.image_urls || (cardForm.image_url ? [cardForm.image_url] : []),

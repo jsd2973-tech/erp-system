@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   BID_FOLLOW_TODAY_KEY,
   BID_SEEN_NOTICE_KEY,
@@ -105,7 +105,10 @@ export function useBidding(currentRole: BidUserRole) {
     addKeyword(kind);
   };
 
+  const bidRequestGenerationRef = useRef(0);
+
   const loadBidNotices = async () => {
+    const generation = ++bidRequestGenerationRef.current;
     setBidLoading(true);
     setBidError("");
     setBidLoadState("idle");
@@ -118,6 +121,7 @@ export function useBidding(currentRole: BidUserRole) {
       if (rangeDays > 90) throw new Error("조회기간은 최대 90일까지 선택할 수 있습니다.");
 
       const result = await fetchBidNotices(bidFilters, keywords);
+      if (generation !== bidRequestGenerationRef.current) return;
       if (result.loadState === "failed") {
         setBidNotices([]);
         setBidDiagnostics(result.diagnostics);
@@ -152,18 +156,20 @@ export function useBidding(currentRole: BidUserRole) {
       } catch {
         // localStorage가 막힌 환경에서도 공고 조회는 계속합니다.
       }
+      if (generation !== bidRequestGenerationRef.current) return;
       setBidNotices(withBadges);
       setBidFetchedAt(new Date().toISOString());
       setBidDiagnostics({ ...result.diagnostics, matchedCount: withBadges.length });
       setBidLoadState(result.loadState);
       if (result.error) setBidError(result.error);
     } catch (error) {
+      if (generation !== bidRequestGenerationRef.current) return;
       setBidNotices([]);
       setBidDiagnostics(null);
       setBidLoadState("failed");
       setBidError(error instanceof Error ? error.message : "입찰공고를 불러오지 못했습니다.");
     } finally {
-      setBidLoading(false);
+      if (generation === bidRequestGenerationRef.current) setBidLoading(false);
     }
   };
 
