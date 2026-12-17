@@ -5,12 +5,13 @@
 -- [주의]
 -- 1. 이 파일은 100% 읽기 전용(SELECT 전용) 점검 스크립트입니다.
 -- 2. 자동 실행되는 supabase/migrations 폴더에 넣지 마세요.
--- 3. 운영 반영 전 Supabase SQL Editor에서 읽기 전용으로 실행하여
---    모든 점검 항목의 결과를 저장·검토한 뒤 3차 SQL 적용 여부를 결정하세요.
+-- 3. 테이블 목록은 restore_erp_backup_atomic_review.sql의 v_allowed_tables 34개와
+--    정확히 일치하도록 통일되었습니다.
+-- 4. deleted_records의 JSON 컬럼은 실제 운영 스키마에 맞춰 data 컬럼을 사용합니다.
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
--- [점검 1] 34개 백업 대상 업무 테이블 존재 여부, RLS 활성화 여부, 예상 행 수
+-- [점검 1] restore_erp_backup_atomic 기준 34개 업무 테이블 존재·RLS·예상 행 수
 -- ----------------------------------------------------------------------------
 SELECT
   t.table_name,
@@ -20,17 +21,40 @@ SELECT
   COALESCE(s.n_live_tup, 0) AS approx_row_count
 FROM (
   VALUES
-    ('vendors'), ('items'), ('warehouses'), ('purchases'), ('maints'),
-    ('maintenance_purchase_links'), ('card_statements'), ('deleted_records'),
-    ('activity_logs'), ('permits'), ('vendor_accounts'), ('receipt_photos'),
-    ('maintenance_photos'), ('maintenance_schedules'), ('update_notices'),
-    ('site_notices'), ('user_permissions'), ('layout_hotspots'),
-    ('equipment_categories'), ('equipment_items'), ('equipment_inspections'),
-    ('equipment_documents'), ('maintenance_equipment_settings'),
-    ('fuel_records'), ('fuel_inventory'), ('fuel_unit_prices'),
-    ('dispatch_customers'), ('dispatch_sites'), ('dispatch_vehicles'),
-    ('dispatch_drivers'), ('dispatch_orders'), ('dispatch_order_vehicles'),
-    ('dispatch_trips'), ('dispatch_trip_locations'), ('dispatch_trip_corrections')
+    ('vendors'),
+    ('warehouse_groups'),
+    ('warehouses'),
+    ('items'),
+    ('layout_hotspots'),
+    ('maintenance_equipment_items'),
+    ('maintenance_equipment_history'),
+    ('maintenance_equipment_settings'),
+    ('purchases'),
+    ('maints'),
+    ('maintenance_purchase_links'),
+    ('card_uses'),
+    ('permit_renewals'),
+    ('vendor_accounts'),
+    ('receipt_photos'),
+    ('maintenance_photos'),
+    ('maintenance_schedules'),
+    ('update_notices'),
+    ('site_notices'),
+    ('user_permissions'),
+    ('activity_logs'),
+    ('deleted_records'),
+    ('fuel_master_options'),
+    ('fuel_records'),
+    ('dispatch_customers'),
+    ('dispatch_locations'),
+    ('dispatch_items'),
+    ('dispatch_vehicles'),
+    ('dispatch_drivers'),
+    ('dispatch_orders'),
+    ('dispatch_order_vehicles'),
+    ('dispatch_trips'),
+    ('dispatch_trip_locations'),
+    ('dispatch_trip_corrections')
 ) AS t(table_name)
 LEFT JOIN pg_namespace n ON n.nspname = 'public'
 LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name AND c.relkind = 'r'
@@ -38,7 +62,7 @@ LEFT JOIN pg_stat_user_tables s ON s.schemaname = 'public' AND s.relname = t.tab
 ORDER BY t.table_name;
 
 -- ----------------------------------------------------------------------------
--- [점검 2] 기존 3차 SQL 객체(컬럼·함수·트리거) 사전 존재 여부 확인
+-- [점검 2] 기존 3차 SQL 객체(컬럼·함수) 사전 존재 여부 확인
 -- ----------------------------------------------------------------------------
 SELECT
   table_name,
@@ -66,8 +90,7 @@ WHERE n.nspname IN ('public', 'private')
     'restore_deleted_record_atomic',
     'restore_erp_backup_atomic',
     'erp_check_idempotency',
-    'erp_store_idempotency',
-    'erp_enforce_link_quantities'
+    'erp_store_idempotency'
   )
 ORDER BY n.nspname, p.proname;
 
@@ -100,7 +123,7 @@ WHERE schemaname = 'public'
 ORDER BY tablename, cmd, policyname;
 
 -- ----------------------------------------------------------------------------
--- [점검 4] 기존 배차 푸시/알림 관련 트리거 목록 확인
+-- [점검 4] 기존 배차 푸시/알림 및 핵심 테이블 트리거 목록 확인
 -- ----------------------------------------------------------------------------
 SELECT
   c.relname AS table_name,
@@ -112,7 +135,14 @@ JOIN pg_class c ON c.oid = tg.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'public'
   AND NOT tg.tgisinternal
-  AND c.relname IN ('dispatch_orders', 'dispatch_order_vehicles', 'dispatch_trips', 'purchases', 'maints', 'maintenance_purchase_links')
+  AND c.relname IN (
+    'dispatch_orders',
+    'dispatch_order_vehicles',
+    'dispatch_trips',
+    'purchases',
+    'maints',
+    'maintenance_purchase_links'
+  )
 ORDER BY c.relname, tg.tgname;
 
 -- ----------------------------------------------------------------------------
@@ -173,7 +203,7 @@ WHERE qty_raw IS NOT NULL
 LIMIT 100;
 
 -- ----------------------------------------------------------------------------
--- [점검 6] 기존 데이터 이상: maints.items 행 ID 누락·중복·비정상 수량 점검
+-- [점검 6] 기존 데이터 이상: maints.items 행 ID 누락·중복 점검
 -- ----------------------------------------------------------------------------
 WITH m_rows AS (
   SELECT
@@ -284,12 +314,12 @@ WHERE maint_qty < 0 OR total_linked_qty > maint_qty
 LIMIT 100;
 
 -- ----------------------------------------------------------------------------
--- [점검 8] deleted_records source_table 분포 및 NULL/비표준 레코드 확인
+-- [점검 8] deleted_records source_table 분포 및 NULL/비표준 data 레코드 확인
 -- ----------------------------------------------------------------------------
 SELECT
   COALESCE(source_table, '(NULL)') AS source_table,
   COUNT(*) AS row_count,
-  COUNT(*) FILTER (WHERE payload IS NULL) AS null_payload_count
+  COUNT(*) FILTER (WHERE data IS NULL) AS null_data_count
 FROM public.deleted_records
 GROUP BY COALESCE(source_table, '(NULL)')
 ORDER BY row_count DESC;

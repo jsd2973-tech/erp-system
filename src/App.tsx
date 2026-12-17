@@ -111,6 +111,7 @@ import {
   executeAtomicPurchaseSave,
   executeAtomicRestoreFromTrash,
   isAtomicErpEnabled,
+  reconcileRetrySessionUser,
 } from "./features/integrity/atomicErpClient";
 import { completeMaintenanceSchedule } from "./features/maintenance/maintenanceSchedule";
 import { createMaintenanceService } from "./features/maintenance/maintenanceService";
@@ -2658,12 +2659,21 @@ export default function App() {
     }
   };
 
+  const lastAuthenticatedUserRef = useRef("");
+
   useEffect(() => {
-    purchaseRetryManagerRef.current.clear();
-    maintRetryManagerRef.current.clear();
-    editingPurchaseBaseVersionRef.current = null;
-    editingMaintBaseVersionRef.current = null;
-  }, [userEmail]);
+    const result = reconcileRetrySessionUser({
+      authLoading,
+      previousAuthenticatedUser: lastAuthenticatedUserRef.current,
+      nextUserEmail: userEmail,
+      managers: [purchaseRetryManagerRef.current, maintRetryManagerRef.current],
+      onResetEditingVersions: () => {
+        editingPurchaseBaseVersionRef.current = null;
+        editingMaintBaseVersionRef.current = null;
+      },
+    });
+    lastAuthenticatedUserRef.current = result.nextAuthenticatedUser;
+  }, [authLoading, userEmail]);
 
   const clearPurchaseForm = () => {
     setPurchaseHeader({ date: getTodayKey(), vendor: "", warehouse: "", image_urls: [] });
@@ -2798,15 +2808,20 @@ export default function App() {
       const persistedPurchase = saveResult.data ? toPurchase(saveResult.data) : payload;
       const syncedPurchase = purchaseReceipt.reconcileLoaded([persistedPurchase], loadRevision)[0] || persistedPurchase;
       setPurchases((prev) => (editingPurchaseId ? prev.map((p) => (p.id === editingPurchaseId ? syncedPurchase : p)) : [syncedPurchase, ...prev]));
+      let activityLogFailed = false;
       if (!purchaseRetryEntry.activityLogged) {
-        await addActivityLog({
+        const logged = await addActivityLog({
           module: "구매",
           action: editingPurchaseId ? "수정" : "등록",
           target_id: syncedPurchase.id,
           target_title: `${syncedPurchase.vendor || "-"} / ${getPurchaseItemSummary(syncedPurchase)}`,
           detail: `${syncedPurchase.date || "-"} · ${syncedPurchase.warehouse || "-"} · ${money(syncedPurchase.total)}원`,
         });
-        purchaseRetryManagerRef.current.markActivityLogged(purchaseRetryEntry.requestId);
+        if (logged) {
+          purchaseRetryManagerRef.current.markActivityLogged(purchaseRetryEntry.requestId);
+        } else {
+          activityLogFailed = true;
+        }
       }
       if (linkingReceiptPhotoId) {
         await markReceiptPhotoProcessed(linkingReceiptPhotoId);
@@ -2814,7 +2829,11 @@ export default function App() {
       }
       clearPurchaseForm();
       setPurchaseEntryPopupOpen(false);
-      showToast(editingPurchaseId ? "구매내역을 수정했습니다." : "구매내역을 저장했습니다.");
+      showToast(
+        activityLogFailed
+          ? (editingPurchaseId ? "구매내역을 수정했습니다. (작업로그 기록에 실패했습니다.)" : "구매내역을 저장했습니다. (작업로그 기록에 실패했습니다.)")
+          : (editingPurchaseId ? "구매내역을 수정했습니다." : "구매내역을 저장했습니다."),
+      );
       setMenuTab("list");
     } catch (error: any) {
       const message = error?.message ? `구매 저장 중 오류: ${error.message}` : "구매 저장 중 알 수 없는 오류가 발생했습니다.";
@@ -4337,8 +4356,9 @@ const purchasePriceHistoryMap = useMemo(
           ...persistedLinks,
         ]);
 
+        let maintActivityLogFailed = false;
         if (!retryEntry.activityLogged) {
-          await addActivityLog({
+          let allLogsOk = await addActivityLog({
             module: "정비",
             action: isNewMaint ? "등록" : "수정",
             target_id: targetMaintId,
@@ -4348,7 +4368,7 @@ const purchasePriceHistoryMap = useMemo(
           const linkChanges = getMaintenancePurchaseLinkChanges(previousLinks, persistedLinks);
           if (linkChanges.changed) {
             if (linkChanges.added.length) {
-              await addActivityLog({
+              const addedOk = await addActivityLog({
                 module: "정비",
                 action: "구매품목 연결",
                 target_id: targetMaintId,
@@ -4357,9 +4377,10 @@ const purchasePriceHistoryMap = useMemo(
                   (link.vendor_snapshot || "거래처 미입력") + " · " + (link.item_name || "품목") + " · " + link.used_qty + " 사용"
                 ).join(" / "),
               });
+              allLogsOk = allLogsOk && addedOk;
             }
             if (linkChanges.removed.length) {
-              await addActivityLog({
+              const removedOk = await addActivityLog({
                 module: "정비",
                 action: "구매품목 연결 해제",
                 target_id: targetMaintId,
@@ -4368,9 +4389,14 @@ const purchasePriceHistoryMap = useMemo(
                   (link.vendor_snapshot || "거래처 미입력") + " · " + (link.item_name || "품목") + " · " + link.used_qty + " 사용"
                 ).join(" / "),
               });
+              allLogsOk = allLogsOk && removedOk;
             }
           }
-          maintRetryManagerRef.current.markActivityLogged(retryEntry.requestId);
+          if (allLogsOk) {
+            maintRetryManagerRef.current.markActivityLogged(retryEntry.requestId);
+          } else {
+            maintActivityLogFailed = true;
+          }
         }
         if (linkingMaintenancePhotoId) {
           await markMaintenancePhotoProcessed(linkingMaintenancePhotoId);
@@ -4378,7 +4404,11 @@ const purchasePriceHistoryMap = useMemo(
         }
 
         clearMaintForm();
-        showToast(isNewMaint ? "정비내역을 저장했습니다." : "정비내역을 수정했습니다.");
+        showToast(
+          maintActivityLogFailed
+            ? (isNewMaint ? "정비내역을 저장했습니다. (작업로그 기록에 실패했습니다.)" : "정비내역을 수정했습니다. (작업로그 기록에 실패했습니다.)")
+            : (isNewMaint ? "정비내역을 저장했습니다." : "정비내역을 수정했습니다."),
+        );
         setMenuTab(canAccessTab(maintReturnTab) ? maintReturnTab : "maint_list");
         return;
       }
@@ -4739,9 +4769,9 @@ const purchasePriceHistoryMap = useMemo(
     target_id?: string;
     target_title?: string;
     detail?: string;
-  }) => {
+  }): Promise<boolean> => {
     try {
-      await supabase.from("activity_logs").insert({
+      const { error } = await supabase.from("activity_logs").insert({
         id: uid(),
         module,
         action,
@@ -4752,8 +4782,14 @@ const purchasePriceHistoryMap = useMemo(
         user_role: currentRole,
         created_at: new Date().toISOString(),
       });
+      if (error) {
+        console.error("activity log failed", error);
+        return false;
+      }
+      return true;
     } catch (error) {
       console.error("activity log failed", error);
+      return false;
     }
   };
 
@@ -4881,7 +4917,9 @@ const purchasePriceHistoryMap = useMemo(
     todayKey: getTodayKey,
     createId: uid,
     money,
-    addActivityLog,
+    addActivityLog: async (record) => {
+      await addActivityLog(record);
+    },
     showToast: (message) => showToast(message),
     moveToTrash,
     uploadTools: {
@@ -7283,7 +7321,9 @@ const purchasePriceHistoryMap = useMemo(
               editMaint(record);
               setMaintReturnTab("maint_equipment");
             }}
-            log={addActivityLog}
+            log={async (activity) => {
+              await addActivityLog(activity);
+            }}
             showToast={showToast}
             todayKey={getTodayKey()}
           />

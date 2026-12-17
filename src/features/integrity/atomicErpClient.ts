@@ -217,6 +217,66 @@ export const createAtomicRetryManager = (
   return { read, prepare, markActivityLogged, clear };
 };
 
+export type AtomicRetryManagerLike = {
+  read: () => AtomicRetryEntry | null;
+  clear: () => void;
+};
+
+/**
+ * 인증 세션 초기화·새로고침·로그아웃·계정 전환 시 재시도 저장소 정합화.
+ * - authLoading=true (초기 세션 확인 중): 저장소를 건드리지 않아 새로고침 시 동일 사용자의 요청 정보를 보존한다.
+ * - authLoading=false & nextUserKey="" (로그아웃/미인증): 즉시 모든 재시도 상태 및 편집 기준 버전을 초기화한다.
+ * - authLoading=false & 동일 사용자 새로고침: 기존 사용자의 요청 정보는 유지하고, 타 사용자 잔여 항목만 제거한다.
+ * - authLoading=false & 계정 전환(prev !== next): 즉시 모든 재시도 상태 및 편집 기준 버전을 초기화한다.
+ */
+export const reconcileRetrySessionUser = ({
+  authLoading,
+  previousAuthenticatedUser,
+  nextUserEmail,
+  managers,
+  onResetEditingVersions,
+}: {
+  authLoading: boolean;
+  previousAuthenticatedUser: string;
+  nextUserEmail: string;
+  managers: AtomicRetryManagerLike[];
+  onResetEditingVersions?: () => void;
+}): { nextAuthenticatedUser: string; clearedAll: boolean } => {
+  if (authLoading) {
+    return {
+      nextAuthenticatedUser: previousAuthenticatedUser,
+      clearedAll: false,
+    };
+  }
+
+  const prev = String(previousAuthenticatedUser || "").trim().toLowerCase();
+  const next = String(nextUserEmail || "").trim().toLowerCase();
+
+  // 실제 로그아웃 또는 비로그인 상태
+  if (!next) {
+    managers.forEach((manager) => manager.clear());
+    onResetEditingVersions?.();
+    return { nextAuthenticatedUser: "", clearedAll: true };
+  }
+
+  // 로그인 상태에서 다른 계정으로 전환
+  if (prev && prev !== next) {
+    managers.forEach((manager) => manager.clear());
+    onResetEditingVersions?.();
+    return { nextAuthenticatedUser: next, clearedAll: true };
+  }
+
+  // 최초 마운트/새로고침 후 인증 완료: 동일 사용자 항목은 보존하고, 다른 사용자의 잔여 항목만 제거
+  managers.forEach((manager) => {
+    const entry = manager.read();
+    if (entry && entry.userKey && entry.userKey !== next) {
+      manager.clear();
+    }
+  });
+
+  return { nextAuthenticatedUser: next, clearedAll: false };
+};
+
 /**
  * 구매 저장 실행기:
  * - enabled=false: 기존 legacySave 경로 실행 (기존 동작 100% 보존)

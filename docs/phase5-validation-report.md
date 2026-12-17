@@ -128,3 +128,29 @@
 1. 기존 레거시 코드의 ESLint 오류 179개(주로 `App.tsx`, `supabaseClient.ts`의 `@typescript-eslint/no-explicit-any` 등) 점진적 해소.
 2. Vite 번들 청크 분할(`dist/assets/index-*.js` 2.8MB)로 초기 로딩 성능 개선.
 3. CI(GitHub Actions)에 `npm run test:unit` 및 로컬 PostgreSQL 16 동시성 검증 스크립트(`scripts/run-phase3-local-pg-tests.sh`) 자동화 연동.
+
+---
+
+## 8. 5차 최종 보완 내역 (GPT 운영 읽기 전용 점검 반영)
+
+GPT의 운영 Supabase 읽기 전용 독립 점검 결과(`purchases` 2,292건, `maints` 103건, `maintenance_purchase_links` 77건, 34개 테이블 존재·RLS 모두 활성화, 구매 수량 초과 0건, 정비 품목 ID 누락·중복 0건, **정비 연결 불일치 2건**)를 반영하여 아래 4건을 추가 보완하고 검증했습니다.
+
+1. **운영 사전점검 SQL 수정 및 로컬 PG16 실실행 검증 (`PASS P01`)**
+   - [`supabase/review/phase5_prod_precheck_readonly.sql`](../supabase/review/phase5_prod_precheck_readonly.sql)의 테이블 목록을 `restore_erp_backup_atomic_review.sql`의 `v_allowed_tables` 34개와 정확히 일치하도록 수정하고, `deleted_records.payload` → `deleted_records.data`로 수정.
+   - `scripts/run-phase3-local-pg-tests.sh`의 `P01` 단계에서 사전점검 SQL 전체를 로컬 PostgreSQL 16에 직접 실행해 문법·컬럼·34/34 테이블 일치 확인.
+2. **기존 정비 연결 불일치 2건 원인 분석·예방 및 진단/복구 SQL 작성 (`PASS P02`)**
+   - **발생 가능 원인(실제 코드 기준)**: ① 3차 원자적 RPC 도입 전 비원자적 저장 경로에서 `maints` 본문 저장 후 `replace_maintenance_purchase_links` 실패/누락으로 새 품목 ID와 기존 연결 `maintenance_row_id`가 어긋난 경우, ② 과거 `buildMaintenanceEditData`/`restoreMaintDraft`/`applyMaintenanceTemplate` 경로에서 기존 `row.id`가 재생성되거나 임시저장 품목 ID로 덮어씌워진 경우.
+   - **코드 예방**: [`buildMaintenanceEditData`](../src/features/maintenance/maintenanceModel.ts)에서 기존 `row.id`가 존재할 때 `createId()`를 호출하지 않고 원본 ID를 그대로 보존하도록 보강(`P5-09`). 3차 트리거(`trg_links_integrity_deferred`) 적용 후에는 DB 레벨에서 불일치가 원천 차단됨.
+   - **진단/복구 검토용 SQL**: [`phase5_maint_link_mismatch_diagnose_readonly.sql`](../supabase/review/phase5_maint_link_mismatch_diagnose_readonly.sql)(100% 읽기 전용) 및 [`phase5_maint_link_mismatch_repair_review.sql`](../supabase/review/phase5_maint_link_mismatch_repair_review.sql)(품목명·규격·단가·잔여수량 1:1 완전 일치 시에만 갱신, 모호한 건이 1건이라도 있으면 `SQLSTATE 22023`으로 전체 롤백, 기본 `ROLLBACK` 안전장치 포함). 운영 미실행, 로컬 PG16 `P02`에서 명확/모호 양쪽 검증 완료.
+3. **새로고침 중복 저장 방지 오류 수정 (`P5-07`)**
+   - `App.tsx`의 `[userEmail]` 단일 의존 `useEffect`가 최초 마운트 시에도 `sessionStorage`를 즉시 초기화하던 문제를 수정.
+   - [`reconcileRetrySessionUser`](../src/features/integrity/atomicErpClient.ts)를 도입하고 `[authLoading, userEmail]`에 연결하여, 초기 인증 로딩(`authLoading=true`) 및 동일 사용자 새로고침 시 요청 식별자를 보존하고 실제 로그아웃·계정 전환 시에만 초기화하도록 개선.
+4. **작업로그 오류 처리 수정 (`P5-08`)**
+   - `App.tsx`의 `addActivityLog`가 `supabase.from("activity_logs").insert(...)`의 `{ error }`를 검사하고 `Promise<boolean>`을 반환하도록 수정.
+   - `savePurchase` 및 `saveMaint`에서 로그 기록 실패 시 `activityLogged`를 `true`로 표시하지 않으며, 이미 성공한 본문 저장을 재시도하도록 유도하지 않아 본문 중복 저장 및 재시도 시 로그 중복을 모두 방지.
+5. **최종 보완 검증 수치**
+   - 단위 테스트: **203 / 203 통과** (`P5-07`~`P5-10` 4건 추가)
+   - 로컬 PostgreSQL 16: **전체 통과** (`R01` + `T01`~`T09` + `C01`~`C08-A/B` + `P01`~`P02`)
+   - 프로덕션 빌드 / E2E 타입 검사: **성공** (오류 0건)
+   - ESLint: **179 errors, 10 warnings** (신규 오류 0건)
+

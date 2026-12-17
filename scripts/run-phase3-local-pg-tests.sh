@@ -230,4 +230,71 @@ LINK4=$($DB -tAc "select purchase_id || ':' || used_qty from public.maintenance_
 test "$LINK3" = "p-c08-c:6.000" -a "$LINK4" = "p-c08-d:6.000"
 echo "PASS C08-B: exceeding cross-purchase switch deadlock-free (s1=23514, s2=23514, preserved link3=$LINK3, link4=$LINK4)"
 
-echo "=== ALL PHASE 3 & 4 LOCAL PG16 TESTS PASSED (R01 + T01..T09 + C01..C08-A/B) ==="
+echo "=== [Step 4] 5차 운영 사전점검 SQL 및 정비 연결 불일치 진단/복구 SQL 실실행 검증 (P01~P02) ==="
+# P01: phase5_prod_precheck_readonly.sql 전체 쿼리 문법·컬럼·34개 테이블 실실행 검증
+$DB -f "$ROOT_DIR/supabase/review/phase5_prod_precheck_readonly.sql" >"$PGDIR/p01_precheck.out" 2>&1
+MISSING_TABLES=$($DB -tAc "
+  SELECT COUNT(*) FROM (
+    VALUES
+      ('vendors'),('warehouse_groups'),('warehouses'),('items'),('layout_hotspots'),
+      ('maintenance_equipment_items'),('maintenance_equipment_history'),('maintenance_equipment_settings'),
+      ('purchases'),('maints'),('maintenance_purchase_links'),
+      ('card_uses'),('permit_renewals'),('vendor_accounts'),
+      ('receipt_photos'),('maintenance_photos'),('maintenance_schedules'),
+      ('update_notices'),('site_notices'),('user_permissions'),
+      ('activity_logs'),('deleted_records'),
+      ('fuel_master_options'),('fuel_records'),
+      ('dispatch_customers'),('dispatch_locations'),('dispatch_items'),
+      ('dispatch_vehicles'),('dispatch_drivers'),('dispatch_orders'),
+      ('dispatch_order_vehicles'),('dispatch_trips'),('dispatch_trip_locations'),('dispatch_trip_corrections')
+  ) AS t(table_name)
+  LEFT JOIN pg_namespace n ON n.nspname = 'public'
+  LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name AND c.relkind = 'r'
+  WHERE c.oid IS NULL;
+")
+test "$MISSING_TABLES" = "0"
+echo "PASS P01: phase5_prod_precheck_readonly.sql executed cleanly on local PG16 (34/34 tables matched)"
+
+# P02: 정비 연결 불일치 진단 SQL 실행 + 1:1 명확 매칭 복구 성공 & 모호 매칭 차단(22023) 검증
+$DB -f "$ROOT_DIR/supabase/review/phase5_maint_link_mismatch_diagnose_readonly.sql" >"$PGDIR/p02_diag.out" 2>&1
+
+# 트리거 일시 비활성 없이 과거 불일치 상태를 재현하기 위해 별도 트랜잭션 내 테스트용 불일치 주입 불가(3차 트리거가 차단함) ->
+# 원복 상태(트리거 제거 전 상태)를 시뮬레이션하기 위해 phase3_99_rollback_review.sql 적용 후 불일치 주입 → 진단/복구 검증 → 재적용
+$DB -f "$ROOT_DIR/supabase/review/phase3_99_rollback_review.sql" >/dev/null
+$DB -c "
+  INSERT INTO public.purchases (id, date, vendor, rows)
+  VALUES ('p-p02-1', '2026-12-16', '테스트상사', '[{\"id\":\"pr-a\",\"item\":\"베어링\",\"spec\":\"6205\",\"qty\":2,\"price\":10000},{\"id\":\"pr-b\",\"item\":\"오일씰\",\"spec\":\"35x50\",\"qty\":2,\"price\":5000}]'::jsonb)
+  ON CONFLICT (id) DO NOTHING;
+
+  INSERT INTO public.maints (id, date, warehouse, title, items)
+  VALUES ('m-p02-clear', '2026-12-16', '크러셔', '불일치 명확 테스트', '[{\"id\":\"mr-new-1\",\"item\":\"베어링\",\"spec\":\"6205\",\"qty\":1,\"price\":10000},{\"id\":\"mr-new-2\",\"item\":\"오일씰\",\"spec\":\"35x50\",\"qty\":1,\"price\":5000}]'::jsonb);
+
+  INSERT INTO public.maintenance_purchase_links (id, maintenance_id, maintenance_row_id, purchase_id, purchase_row_id, item_name, spec, used_qty, unit_price_snapshot)
+  VALUES
+    ('00000000-0000-4000-8000-000000000001'::uuid, 'm-p02-clear', 'mr-old-1', 'p-p02-1', 'pr-a', '베어링', '6205', 1, 10000),
+    ('00000000-0000-4000-8000-000000000002'::uuid, 'm-p02-clear', 'mr-old-2', 'p-p02-1', 'pr-b', '오일씰', '35x50', 1, 5000);
+" >/dev/null
+
+# 명확한 1:1 불일치: 진단 SQL에서 SAFE_1_TO_1_CANDIDATE 2건 확인 + 복구 SQL 정상 실행(내부 ROLLBACK)
+SAFE_MATCHES=$($DB -f "$ROOT_DIR/supabase/review/phase5_maint_link_mismatch_diagnose_readonly.sql" | grep -c "SAFE_1_TO_1_CANDIDATE" || true)
+test "$SAFE_MATCHES" = "2"
+$DB -f "$ROOT_DIR/supabase/review/phase5_maint_link_mismatch_repair_review.sql" >"$PGDIR/p02_repair_clear.out" 2>&1
+grep -q "Successfully repaired 2 unambiguous maintenance_purchase_links rows" "$PGDIR/p02_repair_clear.out"
+
+# 모호한 2건(동일 품목명·규격·단가) 추가 시 복구 SQL이 자동 복구 거부(22023) 확인
+$DB -c "
+  INSERT INTO public.maints (id, date, warehouse, title, items)
+  VALUES ('m-p02-ambig', '2026-12-16', '크러셔', '불일치 모호 테스트', '[{\"id\":\"mr-x-1\",\"item\":\"볼트\",\"spec\":\"M10\",\"qty\":1,\"price\":1000},{\"id\":\"mr-x-2\",\"item\":\"볼트\",\"spec\":\"M10\",\"qty\":1,\"price\":1000}]'::jsonb);
+
+  INSERT INTO public.maintenance_purchase_links (id, maintenance_id, maintenance_row_id, purchase_id, purchase_row_id, item_name, spec, used_qty, unit_price_snapshot)
+  VALUES ('00000000-0000-4000-8000-000000000003'::uuid, 'm-p02-ambig', 'mr-x-old', 'p-p02-1', 'pr-a', '볼트', 'M10', 1, 1000);
+" >/dev/null
+if $DB -f "$ROOT_DIR/supabase/review/phase5_maint_link_mismatch_repair_review.sql" >"$PGDIR/p02_repair_ambig.out" 2>&1; then
+  echo "FAIL P02: ambiguous mismatch repair should have aborted!"
+  exit 1
+fi
+grep -q "Repair aborted:" "$PGDIR/p02_repair_ambig.out"
+echo "PASS P02: maint link mismatch diagnose & safe 1:1 repair verified (ambiguous auto-repair blocked)"
+
+echo "=== ALL PHASE 3, 4 & 5 LOCAL PG16 TESTS PASSED (R01 + T01..T09 + C01..C08-A/B + P01..P02) ==="
+

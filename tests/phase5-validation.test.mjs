@@ -28,13 +28,18 @@ const transpileToMjs = (relativePath) => {
 };
 
 const atomicClientPath = transpileToMjs("src/features/integrity/atomicErpClient.ts");
+const maintModelPath = transpileToMjs("src/features/maintenance/maintenanceModel.ts");
 
 const {
   hashAtomicPayload,
   createAtomicRetryManager,
+  reconcileRetrySessionUser,
   executeAtomicPurchaseSave,
   executeAtomicMaintenanceSaveRpc,
 } = await import(pathToFileURL(atomicClientPath).href);
+const {
+  buildMaintenanceEditData,
+} = await import(pathToFileURL(maintModelPath).href);
 
 test.after(() => {
   for (const file of createdFiles) {
@@ -293,3 +298,155 @@ test("P5-06. 운영 사전점검 SQL 파일은 읽기 전용 SELECT 쿼리만 �
   assert.equal(match, null, `읽기 전용 사전점검 SQL에 금지된 변경 구문이 포함되어 있습니다: ${match?.[0]}`);
   assert.match(stripped, /\bSELECT\b/i);
 });
+
+test("P5-07. App 초기화·새로고침 시 동일 사용자의 재시도 정보를 유지하고, 실제 로그아웃 및 계정 전환 시에만 초기화한다", () => {
+  const storage = createMemoryStorage();
+  const purMgr = createAtomicRetryManager("erp_retry_p", storage);
+  const mntMgr = createAtomicRetryManager("erp_retry_m", storage);
+
+  // 새로고침 직전, office@taemyung.co.kr 사용자가 응답 유실로 대기 중인 요청 저장
+  const savedPur = purMgr.prepare({
+    userKey: "office@taemyung.co.kr",
+    payloadForHash: { vendor: "태명", total: 10000 },
+    createRecordId: () => "pur-keep-1",
+    prefix: "pur",
+  });
+  let resetCount = 0;
+  let lastAuthUser = "";
+
+  // 1) 새로고침 직후 초기 마운트: authLoading=true, userEmail="" → 절대 clear하면 안 됨!
+  const step1 = reconcileRetrySessionUser({
+    authLoading: true,
+    previousAuthenticatedUser: lastAuthUser,
+    nextUserEmail: "",
+    managers: [purMgr, mntMgr],
+    onResetEditingVersions: () => { resetCount += 1; },
+  });
+  lastAuthUser = step1.nextAuthenticatedUser;
+  assert.equal(step1.clearedAll, false);
+  assert.equal(resetCount, 0);
+  assert.equal(purMgr.read()?.requestId, savedPur.requestId);
+
+  // 2) 인증 세션 복원 완료: authLoading=false, userEmail="office@taemyung.co.kr" (동일 사용자 새로고침) → 유지!
+  const step2 = reconcileRetrySessionUser({
+    authLoading: false,
+    previousAuthenticatedUser: lastAuthUser,
+    nextUserEmail: "office@taemyung.co.kr",
+    managers: [purMgr, mntMgr],
+    onResetEditingVersions: () => { resetCount += 1; },
+  });
+  lastAuthUser = step2.nextAuthenticatedUser;
+  assert.equal(step2.clearedAll, false);
+  assert.equal(resetCount, 0);
+  assert.equal(purMgr.read()?.requestId, savedPur.requestId);
+  assert.equal(purMgr.read()?.recordId, "pur-keep-1");
+
+  // 3) 다른 계정으로 전환: authLoading=false, userEmail="admin@taemyung.co.kr" → 즉시 초기화!
+  const step3 = reconcileRetrySessionUser({
+    authLoading: false,
+    previousAuthenticatedUser: lastAuthUser,
+    nextUserEmail: "admin@taemyung.co.kr",
+    managers: [purMgr, mntMgr],
+    onResetEditingVersions: () => { resetCount += 1; },
+  });
+  lastAuthUser = step3.nextAuthenticatedUser;
+  assert.equal(step3.clearedAll, true);
+  assert.equal(resetCount, 1);
+  assert.equal(purMgr.read(), null);
+
+  // 4) 새 계정으로 요청 저장 후 실제 로그아웃(authLoading=false, userEmail="") → 즉시 초기화!
+  purMgr.prepare({
+    userKey: "admin@taemyung.co.kr",
+    payloadForHash: { vendor: "태명", total: 20000 },
+    createRecordId: () => "pur-admin-1",
+    prefix: "pur",
+  });
+  const step4 = reconcileRetrySessionUser({
+    authLoading: false,
+    previousAuthenticatedUser: lastAuthUser,
+    nextUserEmail: "",
+    managers: [purMgr, mntMgr],
+    onResetEditingVersions: () => { resetCount += 1; },
+  });
+  assert.equal(step4.clearedAll, true);
+  assert.equal(resetCount, 2);
+  assert.equal(purMgr.read(), null);
+
+  // App.tsx가 [authLoading, userEmail]로 reconcileRetrySessionUser를 호출하는지 검증
+  const appSource = fs.readFileSync(path.join(rootDir, "src/App.tsx"), "utf8");
+  assert.match(appSource, /reconcileRetrySessionUser\(\{[\s\S]*?authLoading,[\s\S]*?nextUserEmail:\s*userEmail/);
+  assert.match(appSource, /\},\s*\[authLoading,\s*userEmail\]\)/);
+});
+
+test("P5-08. addActivityLog는 Supabase insert error를 검사해 boolean을 반환하며 실패 시 activityLogged를 true로 처리하지 않는다", () => {
+  const appSource = fs.readFileSync(path.join(rootDir, "src/App.tsx"), "utf8");
+  assert.match(appSource, /const\s*\{\s*error\s*\}\s*=\s*await supabase\.from\("activity_logs"\)\.insert\(/);
+  assert.match(appSource, /if\s*\(error\)\s*\{\s*console\.error\("activity log failed",\s*error\);\s*return false;\s*\}/);
+  assert.match(appSource, /if\s*\(logged\)\s*\{\s*purchaseRetryManagerRef\.current\.markActivityLogged\(purchaseRetryEntry\.requestId\);/);
+  assert.match(appSource, /if\s*\(allLogsOk\)\s*\{\s*maintRetryManagerRef\.current\.markActivityLogged\(retryEntry\.requestId\);/);
+});
+
+test("P5-09. 정비 수정 화면 진입(buildMaintenanceEditData) 시 기존 품목 ID를 불필요하게 재생성하지 않는다", () => {
+  let generatedCount = 0;
+  const createId = () => `generated-${++generatedCount}`;
+
+  const editData = buildMaintenanceEditData(
+    {
+      id: "maint-existing-1",
+      date: "2026-12-16",
+      warehouse: "크러셔",
+      manager: "홍길동",
+      title: "베어링 교체",
+      detail: "",
+      cost: 11000,
+      items: [
+        { id: "row-keep-1", item: "베어링", spec: "6205", qty: 1, price: 10000, supply: 10000, vat: 1000, total: 11000 },
+        { id: "row-keep-2", item: "오일씰", spec: "35x50", qty: 1, price: 5000, supply: 5000, vat: 500, total: 5500 },
+      ],
+    },
+    createId,
+  );
+
+  assert.equal(generatedCount, 0, "기존 item.id가 존재하면 createId()가 한 번도 호출되면 안 됩니다");
+  assert.deepEqual(
+    editData.items.map((item) => item.id),
+    ["row-keep-1", "row-keep-2"],
+  );
+});
+
+test("P5-10. 운영 사전점검 SQL의 34개 테이블 목록은 restore_erp_backup_atomic_review.sql과 정확히 일치하고 deleted_records.data를 사용한다", () => {
+  const restoreSql = fs.readFileSync(
+    path.join(rootDir, "supabase/review/restore_erp_backup_atomic_review.sql"),
+    "utf8",
+  );
+  const precheckSql = fs.readFileSync(
+    path.join(rootDir, "supabase/review/phase5_prod_precheck_readonly.sql"),
+    "utf8",
+  );
+  const diagnoseSql = fs.readFileSync(
+    path.join(rootDir, "supabase/review/phase5_maint_link_mismatch_diagnose_readonly.sql"),
+    "utf8",
+  );
+
+  const allowedBlockMatch = restoreSql.match(/v_allowed_tables constant text\[\]\s*:=\s*array\[([\s\S]*?)\];/);
+  assert.ok(allowedBlockMatch, "v_allowed_tables 정의를 찾을 수 있어야 합니다");
+  const expectedTables = [...allowedBlockMatch[1].matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1]).sort();
+  assert.equal(expectedTables.length, 34);
+
+  const precheckBlockMatch = precheckSql.match(/FROM\s*\(\s*VALUES([\s\S]*?)\)\s*AS\s*t\(table_name\)/);
+  assert.ok(precheckBlockMatch, "사전점검 SQL의 VALUES 테이블 목록을 찾을 수 있어야 합니다");
+  const precheckTables = [...precheckBlockMatch[1].matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1]).sort();
+  assert.deepEqual(precheckTables, expectedTables);
+
+  // deleted_records는 payload가 아니라 data 컬럼 사용 확인
+  assert.equal(precheckSql.includes("WHERE payload IS NULL"), false);
+  assert.equal(precheckSql.includes("WHERE data IS NULL"), true);
+
+  // 진단 SQL도 100% 읽기 전용 확인
+  const strippedDiag = diagnoseSql
+    .replace(/--[^\n]*/g, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/'(?:''|[^'])*'/g, "''");
+  assert.equal(/\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|MERGE)\b/i.test(strippedDiag), false);
+});
+

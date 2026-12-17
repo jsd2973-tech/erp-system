@@ -266,11 +266,15 @@ export const buildMaintenanceEditData = (record: Maint, createId: () => string) 
   const sourceItems = record.items && record.items.length
     ? record.items
     : [createEmptyMaintItem(createId())];
-  const items = sourceItems.map((row) => ({
-    ...createEmptyMaintItem(createId()),
-    ...row,
-    id: String(row.id || createId()),
-  }));
+  const items = sourceItems.map((row) => {
+    const existingId = String(row.id || "").trim();
+    const stableId = existingId || createId();
+    return {
+      ...createEmptyMaintItem(stableId),
+      ...row,
+      id: stableId,
+    };
+  });
   return { form, items };
 };
 
