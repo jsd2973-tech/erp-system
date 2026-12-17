@@ -182,13 +182,24 @@ export function FuelRecordEditForm({
   onCancel: () => void;
   onSave: () => void;
 }) {
+  const parseEditNumber = (value: string) => {
+    const cleaned = value.replace(/,/g, "").trim();
+    if (!cleaned) return 0;
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
   return <section className="fuel-edit-panel">
-    <div className="fuel-section-title"><div><h3>주유내역 수정</h3><p>현장·유종·차량/장비번호·주유처를 수정할 수 있습니다.</p></div></div>
+    <div className="fuel-section-title"><div><h3>주유내역 수정</h3><p>현장·유종·차량/장비번호·주유처 및 수량·단가·금액을 수정할 수 있습니다.</p></div></div>
     <div className="fuel-manual-grid">
       <label><span>일자 *</span><input type="date" value={record.fuel_date} onChange={(event) => onChange({ ...record, fuel_date: event.target.value })} /></label>
       <label><span>현장</span><input list="fuel-edit-site-options" value={record.site_name} onChange={(event) => onChange({ ...record, site_name: event.target.value })} /><datalist id="fuel-edit-site-options">{allSites.map((name) => <option key={name} value={name} />)}</datalist></label>
       <label><span>유종</span><input list="fuel-edit-product-options" value={record.product_name} onChange={(event) => onChange({ ...record, product_name: event.target.value })} /><datalist id="fuel-edit-product-options">{allProducts.map((name) => <option key={name} value={name} />)}</datalist></label>
       <label><span>차량/장비번호 *</span><input list="fuel-edit-vehicle-options" value={record.vehicle_number} onChange={(event) => onChange({ ...record, vehicle_number: event.target.value })} /><datalist id="fuel-edit-vehicle-options">{vehicleOptions.map((name) => <option key={name} value={name} />)}</datalist></label>
+      <label><span>주유량(L) *</span><input inputMode="decimal" value={String(record.quantity ?? "")} onChange={(event) => onChange({ ...record, quantity: parseEditNumber(event.target.value) })} /></label>
+      <label><span>단가(원/L) *</span><input inputMode="decimal" value={String(record.unit_price ?? "")} onChange={(event) => onChange({ ...record, unit_price: parseEditNumber(event.target.value) })} /></label>
+      <label><span>공급가액</span><input inputMode="numeric" value={String(record.supply_amount ?? "")} onChange={(event) => { const supply = Math.round(parseEditNumber(event.target.value)); onChange({ ...record, supply_amount: supply, line_amount: supply, total_amount: supply + Math.round(Number(record.vat_amount || 0)) }); }} /></label>
+      <label><span>부가세</span><input inputMode="numeric" value={String(record.vat_amount ?? "")} onChange={(event) => { const vat = Math.round(parseEditNumber(event.target.value)); onChange({ ...record, vat_amount: vat, total_amount: Math.round(Number(record.supply_amount || 0)) + vat }); }} /></label>
+      <label><span>합계금액</span><input inputMode="numeric" value={String(record.total_amount ?? "")} onChange={(event) => onChange({ ...record, total_amount: Math.round(parseEditNumber(event.target.value)) })} /></label>
       <label><span>주유처</span><input list="fuel-edit-station-options" value={record.station_name} onChange={(event) => onChange({ ...record, station_name: event.target.value })} /><datalist id="fuel-edit-station-options">{allStations.map((name) => <option key={name} value={name} />)}</datalist></label>
       <label><span>메모</span><input value={record.memo || ""} onChange={(event) => onChange({ ...record, memo: event.target.value })} /></label>
     </div>

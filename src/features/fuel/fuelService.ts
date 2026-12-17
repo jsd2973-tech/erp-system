@@ -2,7 +2,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { fuelMonthBounds, normalizeFuelMasterOptions, normalizeFuelRecord } from "./fuelModel";
 import type { FuelMasterCategory, FuelMasterOption, FuelRecord, ParsedFuelRow } from "./fuelTypes";
 
-export type FuelRecordEdit = Pick<FuelRecord, "fuel_date" | "site_name" | "product_name" | "vehicle_number" | "station_name" | "memo"> & {
+export type FuelRecordEdit = Pick<FuelRecord, "fuel_date" | "site_name" | "product_name" | "vehicle_number" | "station_name" | "memo"> &
+  Partial<Pick<FuelRecord, "quantity" | "unit_price" | "supply_amount" | "vat_amount" | "total_amount" | "line_amount">> & {
   updated_at: string;
 };
 

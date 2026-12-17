@@ -129,6 +129,7 @@ export async function parseFuelFile(file: File, fallbackMonth: string): Promise<
   let lastProduct = "";
   let lastVehicle = "";
   const parsed: ParsedFuelRow[] = [];
+  const occurrenceCounts = new Map<string, number>();
 
   rows.slice(headerIndex + 1).forEach((row) => {
     const valueAt = (index: number) => index >= 0 ? row[index] : "";
@@ -152,7 +153,10 @@ export async function parseFuelFile(file: File, fallbackMonth: string): Promise<
     const usageCount = Math.max(Math.round(asFuelNumber(valueAt(columns.count))) || 1, 1);
     const lineAmount = asFuelNumber(valueAt(columns.lineAmount)) || supply;
     const resolvedSite = resolveFuelImportSite(sourceSite, hasSiteColumn, vehicle);
-    const rawFingerprint = [stationName, fuelDate, resolvedSite.fingerprintSite, product, vehicle, usageCount, quantity, unitPrice, supply, vat, total].join("|");
+    const baseFingerprint = [stationName, fuelDate, resolvedSite.fingerprintSite, product, vehicle, usageCount, quantity, unitPrice, supply, vat, total].join("|");
+    const occurrence = (occurrenceCounts.get(baseFingerprint) || 0) + 1;
+    occurrenceCounts.set(baseFingerprint, occurrence);
+    const rawFingerprint = occurrence === 1 ? baseFingerprint : `${baseFingerprint}|#${occurrence}`;
     parsed.push({
       fuel_date: fuelDate,
       site_name: resolvedSite.siteName,

@@ -81,11 +81,18 @@ export default function FuelManagement({ supabase, vendors = EMPTY_STATEMENT_PAR
   const [mobileReceiptPreview, setMobileReceiptPreview] = useState<{ id: string; url: string; mime: string; name: string } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const receiptInput = useRef<HTMLInputElement>(null);
+  const loadGenerationRef = useRef(0);
+  const importingRef = useRef(false);
+  const editSavingRef = useRef(false);
+  const removingRef = useRef(false);
+  const replaceTargetRef = useRef<FuelRecord | null>(null);
 
   const load = async () => {
+    const requestGeneration = ++loadGenerationRef.current;
     setLoading(true);
     setError("");
     const { data, error: loadError } = await getFuelRecords(supabase, month);
+    if (requestGeneration !== loadGenerationRef.current) return;
     if (loadError) {
       setError(`유류내역을 불러오지 못했습니다. (${loadError.message})`);
       setRecords([]);
@@ -227,54 +234,89 @@ export default function FuelManagement({ supabase, vendors = EMPTY_STATEMENT_PAR
   };
 
   const importPreview = async () => {
-    if (!preview.length) return;
+    if (!preview.length || importingRef.current) return;
+    importingRef.current = true;
     setImporting(true);
     setError("");
-    const payload = preview.map((row) => ({ ...row, source_file: previewFile || row.source_file }));
-    const { error: importError } = await importFuelRows(supabase, payload);
-    setImporting(false);
-    if (importError) {
-      setError(`파일 등록에 실패했습니다. (${importError.message})`);
-      return;
+    try {
+      const payload = preview.map((row) => ({ ...row, source_file: previewFile || row.source_file }));
+      const { error: importError } = await importFuelRows(supabase, payload);
+      if (importError) {
+        setError(`파일 등록에 실패했습니다. (${importError.message})`);
+        return;
+      }
+      const importedMonth = preview[0]?.fuel_date.slice(0, 7);
+      setPreview([]);
+      setPreviewFile("");
+      if (importedMonth && importedMonth !== month) setMonth(importedMonth);
+      else await load();
+    } finally {
+      importingRef.current = false;
+      setImporting(false);
     }
-    const importedMonth = preview[0]?.fuel_date.slice(0, 7);
-    setPreview([]);
-    setPreviewFile("");
-    if (importedMonth && importedMonth !== month) setMonth(importedMonth);
-    else await load();
   };
 
   const saveEditedRecord = async () => {
-    if (!editingRecord) return;
-    if (!editingRecord.fuel_date || !editingRecord.vehicle_number.trim()) { setError("일자와 차량/장비번호를 확인해주세요."); return; }
+    if (!editingRecord || editSavingRef.current) return;
+    const quantity = Number(editingRecord.quantity);
+    const unitPrice = Number(editingRecord.unit_price);
+    const supply = Math.round(Number(editingRecord.supply_amount));
+    const vat = Math.round(Number(editingRecord.vat_amount));
+    const total = Math.round(Number(editingRecord.total_amount));
+    if (!editingRecord.fuel_date || !editingRecord.vehicle_number.trim()) {
+      setError("일자와 차량/장비번호를 확인해주세요.");
+      return;
+    }
+    if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(unitPrice) || unitPrice < 0 || !Number.isFinite(supply) || supply < 0 || !Number.isFinite(vat) || vat < 0 || !Number.isFinite(total) || total < 0) {
+      setError("수량, 단가, 공급가액, 부가세, 합계금액을 올바르게 입력해주세요.");
+      return;
+    }
+    editSavingRef.current = true;
     setEditSaving(true); setError("");
-    const payload = {
-      fuel_date: editingRecord.fuel_date,
-      site_name: editingRecord.site_name.trim() || "미지정",
-      product_name: editingRecord.product_name.trim() || "경유",
-      vehicle_number: editingRecord.vehicle_number.trim(),
-      station_name: editingRecord.station_name.trim() || "미지정 주유소",
-      memo: String(editingRecord.memo || "").trim(),
-      updated_at: new Date().toISOString(),
-    };
-    const { error: updateError } = await updateFuelRecord(supabase, editingRecord.id, payload);
-    setEditSaving(false);
-    if (updateError) { setError(`유류내역을 수정하지 못했습니다. (${updateError.message})`); return; }
-    setEditingRecord(null);
-    await load();
+    try {
+      const payload = {
+        fuel_date: editingRecord.fuel_date,
+        site_name: editingRecord.site_name.trim() || "미지정",
+        product_name: editingRecord.product_name.trim() || "경유",
+        vehicle_number: editingRecord.vehicle_number.trim(),
+        station_name: editingRecord.station_name.trim() || "미지정 주유소",
+        quantity,
+        unit_price: unitPrice,
+        line_amount: supply,
+        supply_amount: supply,
+        vat_amount: vat,
+        total_amount: total,
+        memo: String(editingRecord.memo || "").trim(),
+        updated_at: new Date().toISOString(),
+      };
+      const { error: updateError } = await updateFuelRecord(supabase, editingRecord.id, payload);
+      if (updateError) { setError(`유류내역을 수정하지 못했습니다. (${updateError.message})`); return; }
+      setEditingRecord(null);
+      await load();
+    } finally {
+      editSavingRef.current = false;
+      setEditSaving(false);
+    }
   };
 
   const removeRecord = async (record: FuelRecord) => {
+    if (removingRef.current) return;
     if (!window.confirm(`${record.fuel_date} / ${record.vehicle_number} / ${record.product_name} ${number(record.quantity)}L 내역을 삭제할까요?`)) return;
-    const { error: deleteError } = await deleteFuelRecord(supabase, record.id);
-    if (deleteError) return setError(`삭제하지 못했습니다. (${deleteError.message})`);
-    if (record.receipt_path) await removeFuelReceiptObject(supabase, record.receipt_path);
-    if (receiptTarget?.id === record.id) setReceiptTarget(null);
-    await load();
+    removingRef.current = true;
+    try {
+      const { error: deleteError } = await deleteFuelRecord(supabase, record.id);
+      if (deleteError) return setError(`삭제하지 못했습니다. (${deleteError.message})`);
+      if (record.receipt_path) await removeFuelReceiptObject(supabase, record.receipt_path);
+      if (receiptTarget?.id === record.id) setReceiptTarget(null);
+      await load();
+    } finally {
+      removingRef.current = false;
+    }
   };
 
   const uploadReceipt = async (file?: File) => {
-    if (!receiptTarget || !file) return;
+    const activeTarget = replaceTargetRef.current || receiptTarget;
+    if (!activeTarget || !file) return;
     if (!(file.type.startsWith("image/") || file.type === "application/pdf")) {
       setError("영수증은 사진 또는 PDF 파일만 올릴 수 있습니다.");
       return;
@@ -284,18 +326,21 @@ export default function FuelManagement({ supabase, vendors = EMPTY_STATEMENT_PAR
       return;
     }
     setReceiptBusy(true); setError("");
-    const { patch, error: uploadError } = await uploadFuelRecordReceipt(supabase, receiptTarget, file);
-    if (uploadError || !patch) {
+    try {
+      const { patch, error: uploadError } = await uploadFuelRecordReceipt(supabase, activeTarget, file);
+      if (uploadError || !patch) {
+        setError(uploadError || "영수증 정보를 저장하지 못했습니다.");
+        return;
+      }
+      setReceiptTarget({ ...activeTarget, ...patch });
+      setReceiptPreviewUrl("");
+      setMobileReceiptPreview(null);
+      if (receiptInput.current) receiptInput.current.value = "";
+      await load();
+    } finally {
+      replaceTargetRef.current = null;
       setReceiptBusy(false);
-      setError(uploadError || "영수증 정보를 저장하지 못했습니다.");
-      return;
     }
-    setReceiptTarget({ ...receiptTarget, ...patch });
-    setReceiptPreviewUrl("");
-    setMobileReceiptPreview(null);
-    if (receiptInput.current) receiptInput.current.value = "";
-    setReceiptBusy(false);
-    await load();
   };
 
   const viewReceipt = async () => {
@@ -325,6 +370,7 @@ export default function FuelManagement({ supabase, vendors = EMPTY_STATEMENT_PAR
   };
 
   const replaceReceiptForRecord = (record: FuelRecord) => {
+    replaceTargetRef.current = { ...record };
     setReceiptTarget({ ...record });
     setError("");
     window.setTimeout(() => receiptInput.current?.click(), 0);

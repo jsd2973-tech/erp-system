@@ -544,9 +544,11 @@ const contextQuantityForUnitPrice = (
 ) => {
   if (amount <= 0 || !isPlausibleFuelUnitPrice(unitPrice)) return undefined;
   const quantity = amount / unitPrice;
-  const roundedQuantity = Math.round(quantity * 1000) / 1000;
+  const roundedQuantity = Math.round(quantity * 100) / 100;
   if (!Number.isFinite(roundedQuantity) || roundedQuantity <= 0 || roundedQuantity > 100_000) return undefined;
-  return Math.abs(quantity - roundedQuantity) <= 0.001 ? roundedQuantity : undefined;
+  const isCleanDivision = Math.abs(quantity - roundedQuantity) <= 0.0005;
+  const matchesAmount = Math.abs(Math.round(roundedQuantity * unitPrice) - Math.round(amount)) <= 1;
+  return isCleanDivision && matchesAmount ? roundedQuantity : undefined;
 };
 
 /**

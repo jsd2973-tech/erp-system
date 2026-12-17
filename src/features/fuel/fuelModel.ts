@@ -36,10 +36,73 @@ export const fuelMonthBounds = (month: string) => {
   return { from: `${month}-01`, to: `${month}-${String(end).padStart(2, "0")}` };
 };
 
-export const calculateFuelAmounts = (quantity: number, unitPrice: number) => {
+export type FuelUnitPriceVatMode = "exclusive" | "inclusive";
+
+export const calculateFuelAmounts = (
+  quantity: number,
+  unitPrice: number,
+  vatMode: FuelUnitPriceVatMode = "exclusive",
+) => {
+  if (vatMode === "inclusive") {
+    const total = Math.round(quantity * unitPrice);
+    const supply = Math.round(total / 1.1);
+    return { supply, vat: total - supply, total };
+  }
   const supply = Math.round(quantity * unitPrice);
   const vat = Math.round(supply * 0.1);
   return { supply, vat, total: supply + vat };
+};
+
+export const inferFuelUnitPriceVatMode = (
+  record?: Partial<Pick<FuelRecord, "quantity" | "unit_price" | "supply_amount" | "total_amount">> | null,
+): FuelUnitPriceVatMode => {
+  const quantity = Number(record?.quantity || 0);
+  const unitPrice = Number(record?.unit_price || 0);
+  const supply = Number(record?.supply_amount || 0);
+  const total = Number(record?.total_amount || 0);
+  if (quantity <= 0 || unitPrice <= 0 || total <= 0) return "exclusive";
+  const product = quantity * unitPrice;
+  const inclusiveDiff = Math.abs(Math.round(product) - Math.round(total));
+  const exclusiveDiff = supply > 0
+    ? Math.abs(Math.round(product) - Math.round(supply))
+    : Math.abs(Math.round(product * 1.1) - Math.round(total));
+  return inclusiveDiff < exclusiveDiff ? "inclusive" : "exclusive";
+};
+
+export const resolveFuelEntryAmounts = ({
+  quantity,
+  unitPrice,
+  vatMode = "exclusive",
+  supplyText = "",
+  vatText = "",
+  totalText = "",
+}: {
+  quantity: number;
+  unitPrice: number;
+  vatMode?: FuelUnitPriceVatMode;
+  supplyText?: string;
+  vatText?: string;
+  totalText?: string;
+}) => {
+  const hasSupply = supplyText.trim() !== "";
+  const hasVat = vatText.trim() !== "";
+  const hasTotal = totalText.trim() !== "";
+
+  if (hasTotal && !hasSupply && !hasVat) {
+    const total = Math.round(asFuelNumber(totalText));
+    const supply = Math.round(total / 1.1);
+    return { supply, vat: total - supply, total };
+  }
+
+  const calculated = calculateFuelAmounts(quantity, unitPrice, vatMode);
+  const supply = hasSupply ? Math.round(asFuelNumber(supplyText)) : calculated.supply;
+  const vat = hasVat
+    ? Math.round(asFuelNumber(vatText))
+    : hasSupply
+      ? Math.round(supply * 0.1)
+      : calculated.vat;
+  const total = hasTotal ? Math.round(asFuelNumber(totalText)) : supply + vat;
+  return { supply, vat, total };
 };
 
 const FACTORY_VEHICLE_SUFFIXES = new Set(["1166", "1184", "1237", "4761", "5907", "6086", "9366"]);
