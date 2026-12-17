@@ -105,7 +105,7 @@ import {
   validateAndPlanRestore,
 } from "./features/backup/backupRestore";
 import {
-  createAtomicRequestId,
+  createAtomicRetryManager,
   executeAtomicMaintenanceSaveRpc,
   executeAtomicMoveToTrash,
   executeAtomicPurchaseSave,
@@ -114,7 +114,10 @@ import {
 } from "./features/integrity/atomicErpClient";
 import { completeMaintenanceSchedule } from "./features/maintenance/maintenanceSchedule";
 import { createMaintenanceService } from "./features/maintenance/maintenanceService";
-import { createMaintenancePurchaseLinkService } from "./features/maintenance/maintenancePurchaseLinkService";
+import {
+  createMaintenancePurchaseLinkService,
+  getMaintenancePurchaseLinkChanges,
+} from "./features/maintenance/maintenancePurchaseLinkService";
 import { MaintenanceList, MaintenanceStats } from "./features/maintenance/MaintenanceScreens";
 import {
   executePurchaseExcelImport,
@@ -1385,8 +1388,8 @@ export default function App() {
   const [purchasePaymentSavingId, setPurchasePaymentSavingId] = useState("");
   const [purchaseDraftReady, setPurchaseDraftReady] = useState(false);
   const purchaseSavingRef = useRef(false);
-  const purchaseSaveRequestIdRef = useRef("");
-  const pendingNewPurchaseIdRef = useRef("");
+  const editingPurchaseBaseVersionRef = useRef<number | null>(null);
+  const purchaseRetryManagerRef = useRef(createAtomicRetryManager("taemyung_atomic_req_purchase"));
   const [purchaseEntryPopupOpen, setPurchaseEntryPopupOpen] = useState(false);
   const [purchaseSearch, setPurchaseSearch] = useState<PurchaseSearch>({ from: "", to: "", vendor: "", warehouse: "", item: "", taxInvoice: "", paymentStatus: "", receiptStatus: "" });
   const [purchasePriceHistoryModal, setPurchasePriceHistoryModal] = useState<PurchasePriceHistory | null>(null);
@@ -1400,8 +1403,8 @@ export default function App() {
   const [maintUploading, setMaintUploading] = useState(false);
   const [maintDraftReady, setMaintDraftReady] = useState(false);
   const maintSavingRef = useRef(false);
-  const maintSaveRequestIdRef = useRef("");
-  const pendingNewMaintIdRef = useRef("");
+  const editingMaintBaseVersionRef = useRef<number | null>(null);
+  const maintRetryManagerRef = useRef(createAtomicRetryManager("taemyung_atomic_req_maint"));
   const maintUploadSessionRef = useRef(createUploadSessionGuard());
   const [maintSaveError, setMaintSaveError] = useState("");
   const [maintSearch, setMaintSearch] = useState({ from: "", to: "", warehouse: "", keyword: "" });
@@ -2655,13 +2658,20 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    purchaseRetryManagerRef.current.clear();
+    maintRetryManagerRef.current.clear();
+    editingPurchaseBaseVersionRef.current = null;
+    editingMaintBaseVersionRef.current = null;
+  }, [userEmail]);
+
   const clearPurchaseForm = () => {
     setPurchaseHeader({ date: getTodayKey(), vendor: "", warehouse: "", image_urls: [] });
     setRows([emptyRow()]);
     setEditingPurchaseId("");
     setLinkingReceiptPhotoId("");
-    purchaseSaveRequestIdRef.current = "";
-    pendingNewPurchaseIdRef.current = "";
+    editingPurchaseBaseVersionRef.current = null;
+    purchaseRetryManagerRef.current.clear();
     clearPurchaseDraft();
   };
 
@@ -2727,14 +2737,21 @@ export default function App() {
         ? purchases.find((purchase) => purchase.id === editingPurchaseId)
         : undefined;
       const isNewPurchase = !editingPurchaseId;
-      if (isNewPurchase && !pendingNewPurchaseIdRef.current) {
-        pendingNewPurchaseIdRef.current = uid();
-      }
-      if (!purchaseSaveRequestIdRef.current) {
-        purchaseSaveRequestIdRef.current = createAtomicRequestId("purchase");
-      }
+      const purchaseRetryEntry = purchaseRetryManagerRef.current.prepare({
+        userKey: userEmail || "",
+        payloadForHash: {
+          isNewPurchase,
+          editingPurchaseId,
+          header: purchaseHeader,
+          rows: validRows,
+          total: purchaseTotal,
+        },
+        fixedRecordId: editingPurchaseId || undefined,
+        createRecordId: uid,
+        prefix: "purchase",
+      });
       const payload: Purchase = {
-        id: editingPurchaseId || pendingNewPurchaseIdRef.current,
+        id: editingPurchaseId || purchaseRetryEntry.recordId,
         ...purchaseHeader,
         date: purchaseHeader.date || getTodayKey(),
         rows: validRows,
@@ -2770,8 +2787,8 @@ export default function App() {
         enabled: isAtomicErpEnabled(),
         purchaseDbPayload: fromPurchase(payload),
         isNew: isNewPurchase,
-        expectedVersion: isNewPurchase ? null : (existingPurchase?.row_version ?? 1),
-        requestId: purchaseSaveRequestIdRef.current,
+        expectedVersion: isNewPurchase ? null : editingPurchaseBaseVersionRef.current,
+        requestId: purchaseRetryEntry.requestId,
         rpcSavePurchaseSafe: (args) => supabase.rpc("save_purchase_safe", args),
         legacySave: () => (editingPurchaseId
           ? purchaseService.updatePurchaseDetails(payload)
@@ -2781,7 +2798,7 @@ export default function App() {
       const persistedPurchase = saveResult.data ? toPurchase(saveResult.data) : payload;
       const syncedPurchase = purchaseReceipt.reconcileLoaded([persistedPurchase], loadRevision)[0] || persistedPurchase;
       setPurchases((prev) => (editingPurchaseId ? prev.map((p) => (p.id === editingPurchaseId ? syncedPurchase : p)) : [syncedPurchase, ...prev]));
-      if (!saveResult.idempotentReplay) {
+      if (!purchaseRetryEntry.activityLogged) {
         await addActivityLog({
           module: "구매",
           action: editingPurchaseId ? "수정" : "등록",
@@ -2789,6 +2806,7 @@ export default function App() {
           target_title: `${syncedPurchase.vendor || "-"} / ${getPurchaseItemSummary(syncedPurchase)}`,
           detail: `${syncedPurchase.date || "-"} · ${syncedPurchase.warehouse || "-"} · ${money(syncedPurchase.total)}원`,
         });
+        purchaseRetryManagerRef.current.markActivityLogged(purchaseRetryEntry.requestId);
       }
       if (linkingReceiptPhotoId) {
         await markReceiptPhotoProcessed(linkingReceiptPhotoId);
@@ -3608,8 +3626,10 @@ export default function App() {
   const editPurchase = (p: Purchase) => {
     setMenuTab("new");
     setLinkingReceiptPhotoId("");
-    purchaseSaveRequestIdRef.current = "";
-    pendingNewPurchaseIdRef.current = "";
+    purchaseRetryManagerRef.current.clear();
+    editingPurchaseBaseVersionRef.current = typeof p.row_version === "number" && Number.isFinite(p.row_version)
+      ? p.row_version
+      : null;
     setEditingPurchaseId(p.id);
     setPurchaseHeader({ date: p.date || "", vendor: p.vendor || "", warehouse: p.warehouse || "", image_urls: p.image_urls || (p.image_url ? [p.image_url] : []) });
     setRows((p.rows || []).map((r) => ({ ...r, id: String(r.id || uid()) })));
@@ -4073,8 +4093,8 @@ const purchasePriceHistoryMap = useMemo(
     closeMaintPurchaseLinkModal();
     setEditingMaintId("");
     setPendingSavedMaint(null);
-    maintSaveRequestIdRef.current = "";
-    pendingNewMaintIdRef.current = "";
+    editingMaintBaseVersionRef.current = null;
+    maintRetryManagerRef.current.clear();
     setLinkingMaintenancePhotoId("");
     setMaintSaveError("");
     setMaintReturnTab("maint_list");
@@ -4209,15 +4229,45 @@ const purchasePriceHistoryMap = useMemo(
     try {
       if (isAtomicErpEnabled()) {
         const isNewMaint = !editingMaintId;
-        if (isNewMaint && !pendingNewMaintIdRef.current) {
-          pendingNewMaintIdRef.current = uid();
-        }
-        if (!maintSaveRequestIdRef.current) {
-          maintSaveRequestIdRef.current = createAtomicRequestId("maint");
-        }
-        const targetMaintId = editingMaintId || pendingNewMaintIdRef.current;
-        const existingMaint = editingMaintId ? maints.find((item) => item.id === editingMaintId) : undefined;
         const validItemIds = new Set(validMaintItems.map((row) => row.id));
+        const imageUrls = maintForm.image_urls || [];
+        const baseMaintPayload = {
+          date: maintForm.date || getTodayKey(),
+          warehouse: maintForm.warehouse || "",
+          manager: maintForm.manager || "",
+          title: maintForm.title || "",
+          detail: maintForm.detail || "",
+          cost: maintGrandTotal,
+          items: validMaintItems,
+          supplyTotal: maintSupplyTotal,
+          vatTotal: maintVatTotal,
+          total: maintGrandTotal,
+          image_url: imageUrls[0] || "",
+          image_urls: imageUrls,
+          ...maintenanceEquipmentFields(maintForm),
+        };
+        const draftLinksSignatureInput = maintPurchaseLinksDraft
+          .filter((link) => validItemIds.has(link.maintenance_row_id) && numericValue(link.used_qty) > 0)
+          .map((link) => ({
+            maintenance_row_id: link.maintenance_row_id,
+            purchase_id: link.purchase_id,
+            purchase_row_id: link.purchase_row_id,
+            used_qty: numericValue(link.used_qty),
+            unit_price_snapshot: numericValue(link.unit_price_snapshot),
+          }));
+
+        const retryEntry = maintRetryManagerRef.current.prepare({
+          userKey: userEmail || "anonymous",
+          payloadForHash: {
+            ...baseMaintPayload,
+            links: draftLinksSignatureInput,
+          },
+          fixedRecordId: editingMaintId || undefined,
+          createRecordId: uid,
+          prefix: "maint",
+        });
+        const targetMaintId = retryEntry.recordId;
+        const previousLinks = maintenancePurchaseLinks.filter((link) => link.maintenance_id === targetMaintId);
         const normalizedDraftLinks = maintPurchaseLinksDraft
           .filter((link) => validItemIds.has(link.maintenance_row_id) && numericValue(link.used_qty) > 0)
           .map((link) => ({
@@ -4242,22 +4292,9 @@ const purchasePriceHistoryMap = useMemo(
           return;
         }
 
-        const imageUrls = maintForm.image_urls || [];
         const maintPayload = {
           id: targetMaintId,
-          date: maintForm.date || getTodayKey(),
-          warehouse: maintForm.warehouse || "",
-          manager: maintForm.manager || "",
-          title: maintForm.title || "",
-          detail: maintForm.detail || "",
-          cost: maintGrandTotal,
-          items: validMaintItems,
-          supplyTotal: maintSupplyTotal,
-          vatTotal: maintVatTotal,
-          total: maintGrandTotal,
-          image_url: imageUrls[0] || "",
-          image_urls: imageUrls,
-          ...maintenanceEquipmentFields(maintForm),
+          ...baseMaintPayload,
         };
 
         const atomicRes = await executeAtomicMaintenanceSaveRpc<Maint, MaintenancePurchaseLink>({
@@ -4280,8 +4317,8 @@ const purchasePriceHistoryMap = useMemo(
             maintenance_title_snapshot: link.maintenance_title_snapshot,
           })),
           isNew: isNewMaint,
-          expectedVersion: isNewMaint ? null : (existingMaint?.row_version ?? 1),
-          requestId: maintSaveRequestIdRef.current,
+          expectedVersion: isNewMaint ? null : editingMaintBaseVersionRef.current,
+          requestId: retryEntry.requestId,
           rpcSaveMaintenanceWithLinks: (args) => supabase.rpc("save_maintenance_with_links", args),
           legacySave: async () => ({ ok: false, message: "disabled" }),
         });
@@ -4300,7 +4337,7 @@ const purchasePriceHistoryMap = useMemo(
           ...persistedLinks,
         ]);
 
-        if (!atomicRes.idempotentReplay) {
+        if (!retryEntry.activityLogged) {
           await addActivityLog({
             module: "정비",
             action: isNewMaint ? "등록" : "수정",
@@ -4308,6 +4345,32 @@ const purchasePriceHistoryMap = useMemo(
             target_title: `${persistedMaint.warehouse || "-"} / ${persistedMaint.title || "-"}`,
             detail: `${persistedMaint.date || "-"} · ${money(Number(persistedMaint.total || 0))}원`,
           });
+          const linkChanges = getMaintenancePurchaseLinkChanges(previousLinks, persistedLinks);
+          if (linkChanges.changed) {
+            if (linkChanges.added.length) {
+              await addActivityLog({
+                module: "정비",
+                action: "구매품목 연결",
+                target_id: targetMaintId,
+                target_title: linkChanges.added.map((link) => link.item_name).filter(Boolean).join(", ") || "구매품목",
+                detail: linkChanges.added.map((link) =>
+                  (link.vendor_snapshot || "거래처 미입력") + " · " + (link.item_name || "품목") + " · " + link.used_qty + " 사용"
+                ).join(" / "),
+              });
+            }
+            if (linkChanges.removed.length) {
+              await addActivityLog({
+                module: "정비",
+                action: "구매품목 연결 해제",
+                target_id: targetMaintId,
+                target_title: linkChanges.removed.map((link) => link.item_name).filter(Boolean).join(", ") || "구매품목",
+                detail: linkChanges.removed.map((link) =>
+                  (link.vendor_snapshot || "거래처 미입력") + " · " + (link.item_name || "품목") + " · " + link.used_qty + " 사용"
+                ).join(" / "),
+              });
+            }
+          }
+          maintRetryManagerRef.current.markActivityLogged(retryEntry.requestId);
         }
         if (linkingMaintenancePhotoId) {
           await markMaintenancePhotoProcessed(linkingMaintenancePhotoId);
@@ -4408,8 +4471,8 @@ const purchasePriceHistoryMap = useMemo(
     clearMaintDraft();
     setLinkingMaintenancePhotoId("");
     setPendingSavedMaint(null);
-    maintSaveRequestIdRef.current = "";
-    pendingNewMaintIdRef.current = "";
+    maintRetryManagerRef.current.clear();
+    editingMaintBaseVersionRef.current = typeof m.row_version === "number" && Number.isFinite(m.row_version) ? m.row_version : null;
     setEditingMaintId(m.id);
     setMaintForm({
       ...editData.form,
@@ -8949,6 +9012,15 @@ function BackupPermissionPage({
         return;
       }
 
+      if (!isAtomicErpEnabled()) {
+        alert(
+          "원자적 백업 복구 기능(VITE_ENABLE_ATOMIC_ERP)이 비활성화되어 있어 전체 백업 복구를 차단했습니다(DB 변경 없음).\n"
+          + "운영 DB에 3차 복구 RPC(restore_erp_backup_atomic)를 적용하고 기능 플래그를 활성화한 뒤 다시 실행하세요.\n"
+          + "(안전상 비원자적 순차 복구 방식으로 자동 전환하지 않습니다.)",
+        );
+        return;
+      }
+
       const summary = formatRestorePlanSummary(plan);
       if (!confirm(`사전 검증을 통과했습니다. 아래 내용으로 원자적 복구(restore_erp_backup_atomic)를 실행할까요?\n\n${summary}`)) {
         return;
@@ -8965,13 +9037,15 @@ function BackupPermissionPage({
       const execution = await executeRestorePlan({
         plan,
         callerIsAdmin: Boolean(isAdmin),
-        rpcRestoreAtomic: (payloadByTable) =>
-          supabase.rpc("restore_erp_backup_atomic", {
-            p_payload: payloadByTable,
-            p_options: {
-              allow_user_permissions_restore: hasUserPermissionsRestore,
-            },
-          }),
+        rpcRestoreAtomic: isAtomicErpEnabled()
+          ? (payloadByTable) =>
+            supabase.rpc("restore_erp_backup_atomic", {
+              p_payload: payloadByTable,
+              p_options: {
+                allow_user_permissions_restore: hasUserPermissionsRestore,
+              },
+            })
+          : undefined,
         allowNonAtomicFallback: false,
       });
 

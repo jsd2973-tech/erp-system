@@ -79,9 +79,150 @@ const asRecord = (value: unknown): Record<string, unknown> | null =>
     : null;
 
 /**
+ * 민감한 업무 데이터를 평문 저장하지 않고 요청 내용 변경 여부만 판별하기 위한 결정적 FNV-1a 64-bit 해시.
+ */
+export const hashAtomicPayload = (payload: unknown): string => {
+  const raw = JSON.stringify(payload ?? null) || "";
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+};
+
+export type AtomicRetryEntry = {
+  requestId: string;
+  recordId: string;
+  payloadHash: string;
+  userKey: string;
+  activityLogged: boolean;
+};
+
+export type SimpleStorageLike = {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+  removeItem: (key: string) => void;
+};
+
+/**
+ * 응답 유실·새로고침 재시도·입력 변경·계정 전환을 안전하게 관리하는 요청 식별자 관리자.
+ * - 저장소에는 requestId, recordId, payloadHash, userKey, activityLogged만 기록(업무 평문 미저장).
+ * - 동일 사용자 + 동일 payloadHash 재시도 시 동일 requestId·recordId 유지.
+ * - 입력 내용이 변경되면(payloadHash 불일치) 새 requestId 발급(idempotency_conflict 방지).
+ * - 사용자 로그아웃 또는 계정 변경 시 즉시 폐기.
+ */
+export const createAtomicRetryManager = (
+  storageKey: string,
+  storage?: SimpleStorageLike | null,
+) => {
+  const getStorage = (): SimpleStorageLike | null => {
+    if (storage !== undefined) return storage;
+    try {
+      return typeof sessionStorage !== "undefined" ? sessionStorage : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const read = (): AtomicRetryEntry | null => {
+    const store = getStorage();
+    if (!store) return null;
+    try {
+      const raw = store.getItem(storageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<AtomicRetryEntry>;
+      if (!parsed || typeof parsed.requestId !== "string" || typeof parsed.payloadHash !== "string") {
+        return null;
+      }
+      return {
+        requestId: parsed.requestId,
+        recordId: String(parsed.recordId || ""),
+        payloadHash: parsed.payloadHash,
+        userKey: String(parsed.userKey || ""),
+        activityLogged: parsed.activityLogged === true,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const write = (entry: AtomicRetryEntry) => {
+    const store = getStorage();
+    if (!store) return;
+    try {
+      store.setItem(storageKey, JSON.stringify(entry));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const clear = () => {
+    const store = getStorage();
+    if (!store) return;
+    try {
+      store.removeItem(storageKey);
+    } catch {
+      // ignore
+    }
+  };
+
+  const prepare = ({
+    userKey,
+    payloadForHash,
+    fixedRecordId,
+    createRecordId,
+    prefix,
+  }: {
+    userKey: string;
+    payloadForHash: unknown;
+    fixedRecordId?: string;
+    createRecordId: () => string;
+    prefix: string;
+  }): AtomicRetryEntry => {
+    const normalizedUser = String(userKey || "").trim().toLowerCase();
+    const payloadHash = hashAtomicPayload(payloadForHash);
+    const prev = read();
+
+    if (prev && prev.userKey !== normalizedUser) {
+      clear();
+    } else if (
+      prev
+      && prev.userKey === normalizedUser
+      && prev.payloadHash === payloadHash
+      && (!fixedRecordId || prev.recordId === fixedRecordId)
+    ) {
+      return prev;
+    }
+
+    const next: AtomicRetryEntry = {
+      requestId: createAtomicRequestId(prefix),
+      recordId: fixedRecordId || (prev && prev.userKey === normalizedUser && prev.recordId ? prev.recordId : createRecordId()),
+      payloadHash,
+      userKey: normalizedUser,
+      activityLogged: false,
+    };
+    write(next);
+    return next;
+  };
+
+  const markActivityLogged = (requestId: string) => {
+    const prev = read();
+    if (!prev || prev.requestId !== requestId) return;
+    write({ ...prev, activityLogged: true });
+  };
+
+  return { read, prepare, markActivityLogged, clear };
+};
+
+/**
  * 구매 저장 실행기:
  * - enabled=false: 기존 legacySave 경로 실행 (기존 동작 100% 보존)
- * - enabled=true: save_purchase_safe RPC 실행. 실패·응답 유실 시 절대 legacySave로 자동 폴백하지 않음!
+ * - enabled=true: save_purchase_safe RPC 실행.
+ *   - 수정 요청인데 expectedVersion이 누락(null/undefined)이면 임의로 1을 사용하지 않고 즉시 차단.
+ *   - 실패·응답 유실 시 절대 legacySave로 자동 폴백하지 않음.
  */
 export const executeAtomicPurchaseSave = async <TPersisted = Record<string, unknown>>({
   enabled,
@@ -114,6 +255,15 @@ export const executeAtomicPurchaseSave = async <TPersisted = Record<string, unkn
       return { ok: false, mode: "legacy", message: `구매 저장 실패: ${res.error.message}`, uncertainOutcome: false };
     }
     return { ok: true, mode: "legacy", data: res.data, idempotentReplay: false };
+  }
+
+  if (!isNew && (expectedVersion === null || expectedVersion === undefined || !Number.isFinite(expectedVersion))) {
+    return {
+      ok: false,
+      mode: "atomic",
+      message: "기존 구매내역의 버전 정보(row_version)가 누락되어 동시 수정 충돌을 방지하기 위해 저장을 차단했습니다. 목록을 새로고침한 뒤 다시 편집해 주세요.",
+      uncertainOutcome: false,
+    };
   }
 
   let response: AtomicRpcResponse<unknown>;
@@ -199,6 +349,15 @@ export const executeAtomicMaintenanceSaveRpc = async <TMaint = Record<string, un
       return { ok: false, mode: "legacy", message: res.message, uncertainOutcome: false };
     }
     return { ok: true, mode: "legacy", maintenance: res.data, links: res.links, idempotentReplay: false };
+  }
+
+  if (!isNew && (expectedVersion === null || expectedVersion === undefined || !Number.isFinite(expectedVersion))) {
+    return {
+      ok: false,
+      mode: "atomic",
+      message: "기존 정비내역의 버전 정보(row_version)가 누락되어 동시 수정 충돌을 방지하기 위해 저장을 차단했습니다. 목록을 새로고침한 뒤 다시 편집해 주세요.",
+      uncertainOutcome: false,
+    };
   }
 
   let response: AtomicRpcResponse<unknown>;
