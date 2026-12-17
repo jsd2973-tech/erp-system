@@ -6,7 +6,7 @@ export type ResultPeriodPreset = "today" | "week" | "month" | "custom";
 export type ResultOrder = Pick<
   DispatchOrder,
   "id" | "dispatch_date" | "vendor_id" | "vendor_name" | "item_id" | "item_name"
->;
+> & { status?: string | null; deleted_at?: string | null };
 
 export type ResultTrip = Pick<
   DispatchTrip,
@@ -116,6 +116,7 @@ export function summarizeResults(trips: ResultTrip[], orders: ResultOrder[], fro
     if (trip.status !== "완료") continue;
 
     const order = lookup.get(trip.dispatch_order_id);
+    if (order && (order.status === "취소" || Boolean(order.deleted_at))) continue;
     const unloadingDay = trip.unloading_completed_at ? koreaDay(trip.unloading_completed_at) : "";
     const reportDay = unloadingDay || order?.dispatch_date || "";
     const dateBasis = unloadingDay ? "unloading" : "dispatch";

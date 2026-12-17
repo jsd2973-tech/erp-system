@@ -40,6 +40,8 @@ export const loadTransportResults = async (
         .select("id")
         .gte("dispatch_date", from)
         .lte("dispatch_date", to)
+        .neq("status", "취소")
+        .is("deleted_at", null)
         .order("id")
         .limit(500)
         .abortSignal(signal);
@@ -81,7 +83,11 @@ export const loadTransportResults = async (
 
   const [primaryTrips, fallbackOrderIds] = await Promise.all([collectPrimaryTrips(), collectFallbackOrderIds()]);
   const fallbackTrips = fallbackOrderIds.length ? await collectFallbackTrips(fallbackOrderIds) : [];
-  const trips = [...primaryTrips, ...fallbackTrips];
+  const tripMap = new Map<string, ResultTrip>();
+  for (const trip of [...primaryTrips, ...fallbackTrips]) {
+    if (!tripMap.has(trip.id)) tripMap.set(trip.id, trip);
+  }
+  const trips = [...tripMap.values()];
   const ids = [...new Set(trips.map((trip) => trip.dispatch_order_id))];
   const orders: ResultOrder[] = [];
   for (let i = 0; i < ids.length; i += 100) {
@@ -89,7 +95,7 @@ export const loadTransportResults = async (
     while (true) {
       let query = supabase
         .from("dispatch_orders")
-        .select("id,dispatch_date,vendor_id,vendor_name,item_id,item_name")
+        .select("id,dispatch_date,vendor_id,vendor_name,item_id,item_name,status,deleted_at")
         .in("id", ids.slice(i, i + 100))
         .order("id")
         .limit(100)

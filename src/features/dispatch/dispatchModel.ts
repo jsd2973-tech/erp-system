@@ -440,33 +440,23 @@ export const buildDispatchExceptions = (args: {
     .slice(0, 10);
 };
 
-const latestValue = (values: Array<{ value: string; timestamp: number }>) => [...values]
-  .sort((a, b) => b.timestamp - a.timestamp)[0]?.value || null;
-
 export const buildDailySummary = (id: string, title: string, secondary: string, sourceTrips: DispatchTrip[]): DailySummary => {
   const completed = sourceTrips.filter((trip) => trip.status === "완료");
   const completedVolume = completed.reduce((sum, trip) => sum + (Number.isFinite(trip.actual_volume) ? trip.actual_volume : 0), 0);
   const firstStartedAt = [...sourceTrips]
     .filter((trip) => timestampOf(trip.created_at) > 0)
     .sort((a, b) => timestampOf(a.created_at) - timestampOf(b.created_at))[0]?.created_at || null;
-  const unloadingValues = completed
-    .filter((trip) => timestampOf(trip.unloading_completed_at) > 0)
-    .map((trip) => ({ value: trip.unloading_completed_at as string, timestamp: timestampOf(trip.unloading_completed_at) }));
-  const loadingValues = sourceTrips
-    .filter((trip) => timestampOf(trip.loading_completed_at) > 0)
-    .map((trip) => ({ value: trip.loading_completed_at as string, timestamp: timestampOf(trip.loading_completed_at) }));
-  const createdValues = sourceTrips
-    .filter((trip) => timestampOf(trip.created_at) > 0)
-    .map((trip) => ({ value: trip.created_at, timestamp: timestampOf(trip.created_at) }));
-  const lastActivityAt = latestValue(unloadingValues) || latestValue(loadingValues) || latestValue(createdValues);
-  const lastActivityLabel: ActivityKind | null = unloadingValues.length
-    ? "하차완료"
-    : loadingValues.length
-      ? "상차완료"
-      : createdValues.length
-        ? "운행시작"
-        : null;
-  return { id, title, secondary, completedCount: completed.length, completedVolume, firstStartedAt, lastActivityAt, lastActivityLabel };
+  const latest = latestActivityForTrips(sourceTrips);
+  return {
+    id,
+    title,
+    secondary,
+    completedCount: completed.length,
+    completedVolume,
+    firstStartedAt,
+    lastActivityAt: latest.at,
+    lastActivityLabel: latest.label,
+  };
 };
 
 export const buildDailyDriverSummaries = (args: {
@@ -541,7 +531,12 @@ export const summarizeLiveDispatchStatus = (drivers: DispatchDriver[], rows: Dri
   volume: trips.filter((trip) => trip.status === "완료").reduce((sum, trip) => sum + (Number.isFinite(trip.actual_volume) ? trip.actual_volume : 0), 0),
 });
 
-export const summarizeDispatchOverview = (orders: DispatchOrderWithVehicles[], trips: DispatchTrip[], today: string) => {
+export const summarizeDispatchOverview = (
+  orders: DispatchOrderWithVehicles[],
+  trips: DispatchTrip[],
+  today: string,
+  excludedOrderIds?: ReadonlySet<string>,
+) => {
   const yesterday = new Date(Date.parse(today + "T00:00:00+09:00") - 86400000);
   const dateFormatter = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
@@ -551,9 +546,18 @@ export const summarizeDispatchOverview = (orders: DispatchOrderWithVehicles[], t
     return `${parts.year}-${parts.month}-${parts.day}`;
   };
   const yesterdayKey = dateKey(yesterday);
+  const isDeletedOrder = (order: DispatchOrderWithVehicles) => Boolean((order as DispatchOrderWithVehicles & { deleted_at?: string | null }).deleted_at);
+  const cancelledOrDeletedIds = new Set<string>(excludedOrderIds ? [...excludedOrderIds] : []);
+  orders.forEach((order) => {
+    if (order.status === "취소" || isDeletedOrder(order)) cancelledOrDeletedIds.add(order.id);
+  });
+  const seenTripIds = new Set<string>();
   let actualVolumeToday = 0;
   let actualVolumeYesterday = 0;
   for (const trip of trips) {
+    if (seenTripIds.has(trip.id)) continue;
+    seenTripIds.add(trip.id);
+    if (cancelledOrDeletedIds.has(trip.dispatch_order_id)) continue;
     if (trip.status !== "완료" || !trip.unloading_completed_at) continue;
     const completedAt = new Date(trip.unloading_completed_at);
     if (!Number.isFinite(completedAt.getTime()) || !Number.isFinite(trip.actual_volume)) continue;
@@ -564,9 +568,9 @@ export const summarizeDispatchOverview = (orders: DispatchOrderWithVehicles[], t
   actualVolumeToday = Math.round(actualVolumeToday * 100) / 100;
   actualVolumeYesterday = Math.round(actualVolumeYesterday * 100) / 100;
   return {
-    today: orders.filter((order) => order.dispatch_date === today).length,
-    active: orders.filter((order) => order.status === "진행중").length,
-    done: orders.filter((order) => order.status === "완료").length,
+    today: orders.filter((order) => order.dispatch_date === today && order.status !== "취소" && !isDeletedOrder(order)).length,
+    active: orders.filter((order) => order.status === "진행중" && !isDeletedOrder(order)).length,
+    done: orders.filter((order) => order.status === "완료" && !isDeletedOrder(order)).length,
     actualVolumeToday,
     actualVolumeYesterday,
     actualVolumeDiff: Math.round((actualVolumeToday - actualVolumeYesterday) * 100) / 100,

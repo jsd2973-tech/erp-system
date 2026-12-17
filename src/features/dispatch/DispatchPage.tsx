@@ -435,7 +435,11 @@ export default function DispatchPage({ view, supabase, isAdmin, allowedViews, on
     onNavigate("dispatch_register");
   };
 
-  const summary = useMemo(() => summarizeDispatchOverview(orders, trips, dispatchToday()), [orders, trips]);
+  const deletedOrderIdSet = useMemo(() => new Set(deletedOrders.map((order) => order.id)), [deletedOrders]);
+  const summary = useMemo(
+    () => summarizeDispatchOverview(orders, trips, dispatchToday(), deletedOrderIdSet),
+    [orders, trips, deletedOrderIdSet],
+  );
 
   if (!allowedViews.includes(view)) return <section className="dispatch-panel"><p className="dispatch-error">이 운행관리 메뉴의 사용 권한이 없습니다.</p></section>;
 
