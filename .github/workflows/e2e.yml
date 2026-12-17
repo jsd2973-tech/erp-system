@@ -34,6 +34,13 @@ jobs:
       - run: npm run test:e2e:typecheck
 
   browser-e2e:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        atomic: ["true", "false"]
+    env:
+      VITE_ENABLE_ATOMIC_ERP: ${{ matrix.atomic }}
     needs: build-and-unit
     runs-on: ubuntu-latest
     steps:
@@ -88,7 +95,7 @@ jobs:
         if: always() && steps.e2e-secrets.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-e2e-report
+          name: playwright-e2e-report-atomic-${{ matrix.atomic }}
           path: |
             playwright-report/
             test-results/

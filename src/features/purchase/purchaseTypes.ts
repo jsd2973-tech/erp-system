@@ -30,6 +30,7 @@ export type Purchase = {
   receivedDate?: string;
   image_urls?: string[];
   image_url?: string;
+  row_version?: number;
 };
 
 export type PurchaseSearch = {

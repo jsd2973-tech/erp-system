@@ -103,6 +103,8 @@ export const calculateLinkedMaintenanceItem = (item: MaintItem, unitPrice: numbe
   return { ...item, price: unitPrice, supply, vat, total: supply + vat };
 };
 
+const toMaintQtyMilli = (value: number) => (Number.isFinite(value) ? Math.round(value * 1000) : 0);
+
 export const validateMaintenancePurchaseLinkQuantity = ({
   usedQty,
   maintenanceQty,
@@ -114,18 +116,23 @@ export const validateMaintenancePurchaseLinkQuantity = ({
   remainingQty: number;
   linkedQtyForMaintenanceRow: number;
 }): MaintenancePurchaseLinkValidation => {
-  if (usedQty <= 0) return { valid: false, reason: "non-positive-quantity" };
-  if (usedQty > maintenanceQty) {
+  const usedMilli = toMaintQtyMilli(usedQty);
+  const maintenanceMilli = toMaintQtyMilli(maintenanceQty);
+  const remainingMilli = toMaintQtyMilli(remainingQty);
+  const linkedMilli = toMaintQtyMilli(linkedQtyForMaintenanceRow);
+
+  if (usedMilli <= 0) return { valid: false, reason: "non-positive-quantity" };
+  if (usedMilli > maintenanceMilli) {
     return { valid: false, reason: "maintenance-quantity-exceeded", maintenanceQty };
   }
-  if (usedQty > remainingQty) {
+  if (usedMilli > remainingMilli) {
     return { valid: false, reason: "purchase-remaining-exceeded", remainingQty };
   }
-  if (linkedQtyForMaintenanceRow + usedQty > maintenanceQty) {
+  if (linkedMilli + usedMilli > maintenanceMilli) {
     return {
       valid: false,
       reason: "maintenance-row-quantity-exceeded",
-      linkedQty: linkedQtyForMaintenanceRow,
+      linkedQty: linkedMilli / 1000,
       maintenanceQty,
     };
   }
@@ -259,11 +266,15 @@ export const buildMaintenanceEditData = (record: Maint, createId: () => string) 
   const sourceItems = record.items && record.items.length
     ? record.items
     : [createEmptyMaintItem(createId())];
-  const items = sourceItems.map((row) => ({
-    ...createEmptyMaintItem(createId()),
-    ...row,
-    id: String(row.id || createId()),
-  }));
+  const items = sourceItems.map((row) => {
+    const existingId = String(row.id || "").trim();
+    const stableId = existingId || createId();
+    return {
+      ...createEmptyMaintItem(stableId),
+      ...row,
+      id: stableId,
+    };
+  });
   return { form, items };
 };
 

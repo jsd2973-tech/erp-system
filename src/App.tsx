@@ -35,13 +35,13 @@ import { usePurchaseReceiptStatus } from "./features/purchase/usePurchaseReceipt
 import { PurchaseEntryView, PurchasePriceHistoryModal } from "./features/purchase/PurchaseEntry";
 import { ItemMasterScreen, MasterDataDialogs, VendorMasterScreen, WarehouseMasterScreen } from "./features/master-data/MasterDataScreens";
 import { nextWarehouseCode } from "./features/master-data/masterDataModel";
-import type { MasterItem as Item, Vendor, Warehouse, WarehouseGroup as Group } from "./features/master-data/masterDataTypes";
+import type { MasterItem as Item, Warehouse, WarehouseGroup as Group } from "./features/master-data/masterDataTypes";
 import { useMasterDataModule } from "./features/master-data/useMasterDataModule";
 import { MaintenanceEntry } from "./features/maintenance/MaintenanceEntry";
 import { EquipmentOverview } from "./features/maintenance/EquipmentOverview";
 import { useEquipmentModule } from "./features/maintenance/useEquipmentModule";
 import { maintenanceEquipmentFields, validateMaintenanceEquipment } from "./features/maintenance/equipmentModel";
-import type { EquipmentBackupData, EquipmentItem } from "./features/maintenance/equipmentTypes";
+import type { EquipmentItem } from "./features/maintenance/equipmentTypes";
 import { PurchaseList, PurchaseStatus, type PurchaseScreensUi } from "./features/purchase/PurchaseScreens";
 import { usePurchaseMaintenanceUi } from "./features/purchase/usePurchaseMaintenanceUi";
 import { buildPurchaseMaintenanceCopyRows } from "./features/purchase/purchaseMaintenanceModel";
@@ -68,15 +68,66 @@ import {
   updateMaintenanceItem,
   validateMaintenancePurchaseLinkQuantity,
 } from "./features/maintenance/maintenanceModel";
-import { validateLinkedPurchaseRowsForEdit } from "./features/maintenance/maintenancePurchaseModel";
+import {
+  fromQuantityMilli,
+  toQuantityMilli,
+  validateLinkedPurchaseRowsForEdit,
+  validateMaintenanceSaveLinks,
+} from "./features/maintenance/maintenancePurchaseModel";
+import {
+  createUploadSessionGuard,
+  executeMaintenanceSave,
+  prepareNewMaintenanceEntry,
+  upsertMaintenanceInList,
+  type PendingSavedMaintenance,
+} from "./features/maintenance/maintenanceSave";
+import {
+  BACKUP_TABLE_SPECS,
+  fetchFullBackupSnapshot,
+} from "./features/backup/backupCatalog";
+import {
+  checkStorageObjectExists,
+  collectAllAttachmentReferences,
+  computeSafeCleanupCandidates,
+  downloadBackupAttachments,
+  formatAttachmentRestoreConfirmation,
+  formatCleanupConfirmation,
+  parseAttachmentManifestJson,
+  prepareAttachmentRestorePreview,
+  restoreBackupAttachments,
+  type AttachmentRestorePreview,
+  type AttachmentRestoreSummary,
+} from "./features/backup/backupAttachments";
+import {
+  executeRestorePlan,
+  formatRestorePlanSummary,
+  parseBackupJson,
+  validateAndPlanRestore,
+} from "./features/backup/backupRestore";
+import {
+  createAtomicRetryManager,
+  executeAtomicMaintenanceSaveRpc,
+  executeAtomicMoveToTrash,
+  executeAtomicPurchaseSave,
+  executeAtomicRestoreFromTrash,
+  isAtomicErpEnabled,
+  reconcileRetrySessionUser,
+} from "./features/integrity/atomicErpClient";
+import { completeMaintenanceSchedule } from "./features/maintenance/maintenanceSchedule";
 import { createMaintenanceService } from "./features/maintenance/maintenanceService";
-import { createMaintenancePurchaseLinkService } from "./features/maintenance/maintenancePurchaseLinkService";
+import {
+  createMaintenancePurchaseLinkService,
+  getMaintenancePurchaseLinkChanges,
+} from "./features/maintenance/maintenancePurchaseLinkService";
 import { MaintenanceList, MaintenanceStats } from "./features/maintenance/MaintenanceScreens";
+import {
+  executePurchaseExcelImport,
+  planPurchaseExcelImport,
+} from "./features/purchase/purchaseExcelImport";
 import {
   buildPurchasePriceHistory,
   getPurchasePriceHistoryKey,
   getPurchaseEffectiveUnitPrice,
-  normalizePurchasePriceText,
   type PurchasePriceHistory,
 } from "./features/purchase/purchasePriceHistory";
 
@@ -661,30 +712,6 @@ type DeletedRecord = {
   data: any;
   deleted_by?: string;
   deleted_at?: string;
-};
-
-type BackupExport = EquipmentBackupData & {
-  exported_at: string;
-  exported_by: string;
-  record_counts: Record<string, number>;
-  vendors: Vendor[];
-  warehouse_groups: Group[];
-  warehouses: Warehouse[];
-  items: Item[];
-  purchases: Purchase[];
-  maints: Maint[];
-  maintenance_purchase_links: MaintenancePurchaseLink[];
-  card_uses: CardUse[];
-  receipt_photos: ReceiptPhoto[];
-  maintenance_photos: MaintenancePhoto[];
-  maintenance_schedules: MaintenanceSchedule[];
-  vendor_accounts: VendorAccount[];
-  permits: PermitRenewal[];
-  update_notices: UpdateNotice[];
-  site_notices: SiteNotice[];
-  user_permissions: UserPermission[];
-  activity_logs: ActivityLog[];
-  deleted_records: DeletedRecord[];
 };
 
 const KOREA_TIME_ZONE = "Asia/Seoul";
@@ -1362,6 +1389,8 @@ export default function App() {
   const [purchasePaymentSavingId, setPurchasePaymentSavingId] = useState("");
   const [purchaseDraftReady, setPurchaseDraftReady] = useState(false);
   const purchaseSavingRef = useRef(false);
+  const editingPurchaseBaseVersionRef = useRef<number | null>(null);
+  const purchaseRetryManagerRef = useRef(createAtomicRetryManager("taemyung_atomic_req_purchase"));
   const [purchaseEntryPopupOpen, setPurchaseEntryPopupOpen] = useState(false);
   const [purchaseSearch, setPurchaseSearch] = useState<PurchaseSearch>({ from: "", to: "", vendor: "", warehouse: "", item: "", taxInvoice: "", paymentStatus: "", receiptStatus: "" });
   const [purchasePriceHistoryModal, setPurchasePriceHistoryModal] = useState<PurchasePriceHistory | null>(null);
@@ -1370,10 +1399,14 @@ export default function App() {
   const [maintReturnTab, setMaintReturnTab] = useState<"maint_list" | "maint_equipment">("maint_list");
   const [maintItems, setMaintItems] = useState<MaintItem[]>([emptyMaintItem()]);
   const [editingMaintId, setEditingMaintId] = useState("");
+  const [pendingSavedMaint, setPendingSavedMaint] = useState<PendingSavedMaintenance | null>(null);
   const [maintSaving, setMaintSaving] = useState(false);
   const [maintUploading, setMaintUploading] = useState(false);
   const [maintDraftReady, setMaintDraftReady] = useState(false);
   const maintSavingRef = useRef(false);
+  const editingMaintBaseVersionRef = useRef<number | null>(null);
+  const maintRetryManagerRef = useRef(createAtomicRetryManager("taemyung_atomic_req_maint"));
+  const maintUploadSessionRef = useRef(createUploadSessionGuard());
   const [maintSaveError, setMaintSaveError] = useState("");
   const [maintSearch, setMaintSearch] = useState({ from: "", to: "", warehouse: "", keyword: "" });
   const [showAllMaintSuggestions, setShowAllMaintSuggestions] = useState(false);
@@ -1385,7 +1418,7 @@ export default function App() {
     purchases,
     maintenancePurchaseLinks,
     draftLinks: maintPurchaseLinksDraft,
-    editingMaintenanceId: editingMaintId,
+    editingMaintenanceId: editingMaintId || pendingSavedMaint?.id || "",
     maintenanceRows: maintItems,
     warehouse: maintForm.warehouse,
   });
@@ -2443,9 +2476,14 @@ export default function App() {
     const excelRows = await readExcelRows(file);
     if (!excelRows.length) return alert("엑셀에서 구매내역을 찾지 못했습니다.");
 
-    const existingPurchaseRes = await purchaseService.fetchPurchases(true);
+    const [existingPurchaseRes, existingLinksRes] = await Promise.all([
+      purchaseService.fetchPurchases(true),
+      purchaseService.fetchMaintenancePurchaseLinks(),
+    ]);
     if (existingPurchaseRes.error) return alert(`기존 구매내역 불러오기 실패: ${existingPurchaseRes.error.message}`);
-    const existingPurchases = ((existingPurchaseRes.data || []) as any[]).map(toPurchase);
+    if (existingLinksRes.error) return alert(`기존 정비연결 불러오기 실패: ${existingLinksRes.error.message}`);
+    const existingPurchases = (existingPurchaseRes.data || []).map(toPurchase);
+    const existingLinks = (existingLinksRes.data || []).map(toMaintenancePurchaseLink);
 
     const purchaseImportToken = (value: string) => {
       let hash = 2166136261;
@@ -2561,23 +2599,47 @@ export default function App() {
     const purchaseRows = Array.from(grouped.values());
     if (!purchaseRows.length) return alert("등록할 구매내역이 없습니다. 합계 행이나 빈 행만 있는지 확인하세요.");
 
-    if (newGroups.length) {
+    const importPlan = planPurchaseExcelImport({
+      incomingPurchases: purchaseRows,
+      existingPurchases,
+      maintenancePurchaseLinks: existingLinks,
+      createRowId: uid,
+    });
+
+    if (newGroups.length && (importPlan.toCreate.length || importPlan.toUpdate.length)) {
       const groupError = await upsertInChunks("warehouse_groups", newGroups);
       if (groupError) return alert(`창고 저장 실패: ${groupError.message}`);
     }
 
-    const purchaseError = await purchaseService.upsertPurchasesInChunks(purchaseRows);
-    if (purchaseError) return alert(`구매내역 업로드 실패: ${purchaseError.message}`);
-
-    await addActivityLog({
-      module: "구매",
-      action: "엑셀업로드",
-      target_title: `구매내역 ${purchaseRows.length}건`,
-      detail: `제외 ${skippedRows}행 · 새 창고 ${newGroups.length}건`,
+    const importResult = await executePurchaseExcelImport({
+      plan: importPlan,
+      skippedRows,
+      insertNewPurchasesChunk: (rowsToCreate) => purchaseService.insertNewPurchasesChunkIfAbsent(rowsToCreate),
+      updateExistingPurchase: (purchaseToUpdate) => purchaseService.updatePurchaseDetails(purchaseToUpdate),
     });
 
-    await loadAll();
-    showToast(`구매내역 ${purchaseRows.length}건을 업로드했습니다. 합계·빈 행 ${skippedRows}행은 제외했습니다.`);
+    const issueSummaryLines = [
+      ...importResult.conflicts.map((issue) => `- [동시등록 충돌 보호] ${issue.date} ${issue.vendor}: ${issue.reason}`),
+      ...importResult.blocked.map((issue) => `- [반영 중단] ${issue.date} ${issue.vendor}: ${issue.reason}`),
+      ...importResult.errors.map((issue) => `- [저장 실패] ${issue.date} ${issue.vendor}: ${issue.reason}`),
+    ];
+
+    if (importResult.succeededCount > 0) {
+      await addActivityLog({
+        module: "구매",
+        action: "엑셀업로드",
+        target_title: `구매내역 ${importResult.succeededCount}건`,
+        detail: `신규 ${importResult.createdCount}건 · 수정 ${importResult.updatedCount}건 · 제외 ${skippedRows}행 · 충돌 ${importResult.conflicts.length}건 · 중단 ${importResult.blocked.length}건 · 실패 ${importResult.failedCount}건 · 미처리 ${importResult.unprocessedCount}건 · 새 창고 ${newGroups.length}건`,
+      });
+      await loadAll();
+    }
+
+    const summaryHeader = `구매내역 엑셀 처리 결과: 성공 ${importResult.succeededCount}건(신규 ${importResult.createdCount}, 수정 ${importResult.updatedCount}) · 제외(합계/빈 행) ${skippedRows}행 · 동시충돌 ${importResult.conflicts.length}건 · 반영 중단 ${importResult.blocked.length}건 · 실패 ${importResult.failedCount}건 · 미처리 ${importResult.unprocessedCount}건`;
+    if (issueSummaryLines.length || importResult.unprocessedCount > 0) {
+      alert(`${summaryHeader}\n\n${issueSummaryLines.slice(0, 10).join("\n")}${issueSummaryLines.length > 10 ? `\n...외 ${issueSummaryLines.length - 10}건` : ""}`);
+    } else {
+      showToast(`구매내역 ${importResult.succeededCount}건을 업로드했습니다. 합계·빈 행 ${skippedRows}행은 제외했습니다.`);
+    }
   };
 
   const hasPurchaseFormValue = () => !!(
@@ -2597,11 +2659,29 @@ export default function App() {
     }
   };
 
+  const lastAuthenticatedUserRef = useRef("");
+
+  useEffect(() => {
+    const result = reconcileRetrySessionUser({
+      authLoading,
+      previousAuthenticatedUser: lastAuthenticatedUserRef.current,
+      nextUserEmail: userEmail,
+      managers: [purchaseRetryManagerRef.current, maintRetryManagerRef.current],
+      onResetEditingVersions: () => {
+        editingPurchaseBaseVersionRef.current = null;
+        editingMaintBaseVersionRef.current = null;
+      },
+    });
+    lastAuthenticatedUserRef.current = result.nextAuthenticatedUser;
+  }, [authLoading, userEmail]);
+
   const clearPurchaseForm = () => {
     setPurchaseHeader({ date: getTodayKey(), vendor: "", warehouse: "", image_urls: [] });
     setRows([emptyRow()]);
     setEditingPurchaseId("");
     setLinkingReceiptPhotoId("");
+    editingPurchaseBaseVersionRef.current = null;
+    purchaseRetryManagerRef.current.clear();
     clearPurchaseDraft();
   };
 
@@ -2666,8 +2746,22 @@ export default function App() {
       const existingPurchase = editingPurchaseId
         ? purchases.find((purchase) => purchase.id === editingPurchaseId)
         : undefined;
+      const isNewPurchase = !editingPurchaseId;
+      const purchaseRetryEntry = purchaseRetryManagerRef.current.prepare({
+        userKey: userEmail || "",
+        payloadForHash: {
+          isNewPurchase,
+          editingPurchaseId,
+          header: purchaseHeader,
+          rows: validRows,
+          total: purchaseTotal,
+        },
+        fixedRecordId: editingPurchaseId || undefined,
+        createRecordId: uid,
+        prefix: "purchase",
+      });
       const payload: Purchase = {
-        id: editingPurchaseId || uid(),
+        id: editingPurchaseId || purchaseRetryEntry.recordId,
         ...purchaseHeader,
         date: purchaseHeader.date || getTodayKey(),
         rows: validRows,
@@ -2698,23 +2792,48 @@ export default function App() {
       if (linkedPurchaseEditViolation?.reason === "item-name-changed") {
         return alert("정비에 연결된 구매 품목의 품목명은 변경할 수 없습니다. 규격은 변경할 수 있습니다.");
       }
-      const { error } = await purchaseService.savePurchaseRecord(payload);
-      if (error) return alert(`구매 저장 실패: ${error.message}`);
-      setPurchases((prev) => (editingPurchaseId ? prev.map((p) => (p.id === editingPurchaseId ? payload : p)) : [payload, ...prev]));
-      await addActivityLog({
-        module: "구매",
-        action: editingPurchaseId ? "수정" : "등록",
-        target_id: payload.id,
-        target_title: `${payload.vendor || "-"} / ${getPurchaseItemSummary(payload)}`,
-        detail: `${payload.date || "-"} · ${payload.warehouse || "-"} · ${money(payload.total)}원`,
+      const loadRevision = purchaseReceipt.getLoadRevision();
+      const saveResult = await executeAtomicPurchaseSave({
+        enabled: isAtomicErpEnabled(),
+        purchaseDbPayload: fromPurchase(payload),
+        isNew: isNewPurchase,
+        expectedVersion: isNewPurchase ? null : editingPurchaseBaseVersionRef.current,
+        requestId: purchaseRetryEntry.requestId,
+        rpcSavePurchaseSafe: (args) => supabase.rpc("save_purchase_safe", args),
+        legacySave: () => (editingPurchaseId
+          ? purchaseService.updatePurchaseDetails(payload)
+          : purchaseService.createPurchaseRecord(payload)),
       });
+      if (!saveResult.ok) return alert(saveResult.message);
+      const persistedPurchase = saveResult.data ? toPurchase(saveResult.data) : payload;
+      const syncedPurchase = purchaseReceipt.reconcileLoaded([persistedPurchase], loadRevision)[0] || persistedPurchase;
+      setPurchases((prev) => (editingPurchaseId ? prev.map((p) => (p.id === editingPurchaseId ? syncedPurchase : p)) : [syncedPurchase, ...prev]));
+      let activityLogFailed = false;
+      if (!purchaseRetryEntry.activityLogged) {
+        const logged = await addActivityLog({
+          module: "구매",
+          action: editingPurchaseId ? "수정" : "등록",
+          target_id: syncedPurchase.id,
+          target_title: `${syncedPurchase.vendor || "-"} / ${getPurchaseItemSummary(syncedPurchase)}`,
+          detail: `${syncedPurchase.date || "-"} · ${syncedPurchase.warehouse || "-"} · ${money(syncedPurchase.total)}원`,
+        });
+        if (logged) {
+          purchaseRetryManagerRef.current.markActivityLogged(purchaseRetryEntry.requestId);
+        } else {
+          activityLogFailed = true;
+        }
+      }
       if (linkingReceiptPhotoId) {
         await markReceiptPhotoProcessed(linkingReceiptPhotoId);
         setLinkingReceiptPhotoId("");
       }
       clearPurchaseForm();
       setPurchaseEntryPopupOpen(false);
-      showToast(editingPurchaseId ? "구매내역을 수정했습니다." : "구매내역을 저장했습니다.");
+      showToast(
+        activityLogFailed
+          ? (editingPurchaseId ? "구매내역을 수정했습니다. (작업로그 기록에 실패했습니다.)" : "구매내역을 저장했습니다. (작업로그 기록에 실패했습니다.)")
+          : (editingPurchaseId ? "구매내역을 수정했습니다." : "구매내역을 저장했습니다."),
+      );
       setMenuTab("list");
     } catch (error: any) {
       const message = error?.message ? `구매 저장 중 오류: ${error.message}` : "구매 저장 중 알 수 없는 오류가 발생했습니다.";
@@ -2879,11 +2998,20 @@ export default function App() {
 
 
   const uploadMaintFiles = async (files: FileList | File[]) => {
-    return maintenanceService.uploadAttachments(files, {
+    const uploadSessionVersion = maintUploadSessionRef.current.capture();
+    const uploadedUrls = await maintenanceService.uploadAttachments(files, {
       validateFiles: validateAttachmentFiles,
       compressImage: compressReceiptImage,
       getFileExtension: getUploadFileExtension,
-    }, (fileName, message) => alert(`정비 첨부 업로드 실패 (${fileName}): ${message}`));
+    }, (fileName, message) => {
+      if (maintUploadSessionRef.current.isCurrent(uploadSessionVersion)) {
+        alert(`정비 첨부 업로드 실패 (${fileName}): ${message}`);
+      }
+    });
+    if (!maintUploadSessionRef.current.isCurrent(uploadSessionVersion)) {
+      return [];
+    }
+    return uploadedUrls;
   };
 
 
@@ -3135,40 +3263,31 @@ export default function App() {
   const updateMaintenanceScheduleStatus = async (item: MaintenanceSchedule, status: string) => {
     if (!canEditDeleteRecords) return alert("상태 변경은 관리자만 가능합니다.");
 
-    const { error } = await supabase
-      .from("maintenance_schedules")
-      .update({ status, updated_at: new Date().toISOString() })
-      .eq("id", item.id);
-    if (error) return alert(`정비일정 상태 변경 실패: ${error.message}`);
+    const result = await completeMaintenanceSchedule({
+      item,
+      status,
+      today: getTodayKey(),
+      userEmail,
+      updateScheduleStatus: (scheduleId, nextStatus) =>
+        supabase
+          .from("maintenance_schedules")
+          .update({ status: nextStatus, updated_at: new Date().toISOString() })
+          .eq("id", scheduleId),
+      insertMaintenanceIfAbsent: (maintenance) => maintenanceService.insertMaintenanceIfAbsent(maintenance),
+      fetchMaintenanceById: (maintenanceId) => maintenanceService.fetchMaintenanceById(maintenanceId),
+    });
 
-    setMaintenanceSchedules((prev) => prev.map((x) => (x.id === item.id ? { ...x, status } : x)));
+    if (result.statusUpdated) {
+      setMaintenanceSchedules((prev) => prev.map((x) => (x.id === item.id ? { ...x, status } : x)));
+    }
 
-    if (status !== "완료") return;
+    if (!result.ok) {
+      return alert(result.message);
+    }
 
-    const maintId = `schedule-maint-${item.id}`;
-    const exists = maints.some((m) => m.id === maintId);
-
-    if (!exists) {
-      const newMaint: Maint = {
-        id: maintId,
-        date: item.schedule_date || getTodayKey(),
-        warehouse: item.equipment_name || "",
-        manager: item.worker_name || userEmail || "",
-        title: item.work_detail || "정비일정 완료",
-        detail: item.memo || item.work_detail || "",
-        cost: 0,
-        items: [],
-        supplyTotal: 0,
-        vatTotal: 0,
-        total: 0,
-        image_urls: [],
-      };
-
-      const { error: maintError } = await supabase.from("maints").upsert(newMaint, { onConflict: "id" });
-      if (maintError) return alert(`정비조회 자동등록 실패: ${maintError.message}`);
-
-      setMaints((prev) => [newMaint, ...prev]);
-      showToast("정비일정을 완료 처리하고 정비조회에 자동 등록했습니다.");
+    if (result.maintenanceAction !== "none") {
+      setMaints((prev) => upsertMaintenanceInList(prev, result.maintenance));
+      showToast(result.toastMessage);
     }
   };
 
@@ -3221,19 +3340,37 @@ export default function App() {
 
   const applyMaintenancePhotoToMaint = (item: MaintenancePhoto) => {
     if (!isAdmin) return alert("관리자만 정비등록에 반영할 수 있습니다.");
+    if (maintSavingRef.current) return;
 
-    setMaintForm({
-      date: item.maint_date || getTodayKey(),
-      warehouse: item.equipment_name || "",
-      manager: userEmail || "",
-      title: item.is_urgent ? "긴급 정비" : "정비",
-      detail: item.memo || "",
-      cost: "",
-      image_urls: item.image_urls || [],
+    const transition = prepareNewMaintenanceEntry({
+      hasUnsavedOrPending: hasMaintFormValue(),
+      pendingSavedMaint,
+      confirmReplace: (message) => window.confirm(message),
+      confirmMessage: "작성 중인 정비등록 내용을 초기화하고 선택한 정비사진을 반영할까요?",
+      nextForm: {
+        date: item.maint_date || getTodayKey(),
+        warehouse: item.equipment_name || "",
+        manager: userEmail || "",
+        title: item.is_urgent ? "긴급 정비" : "정비",
+        detail: item.memo || "",
+        cost: "",
+        image_urls: item.image_urls || [],
+      },
+      nextItems: [emptyMaintItem()],
+      linkingMaintenancePhotoId: item.id,
+      returnTab: "maint_list",
     });
-    setMaintItems([emptyMaintItem()]);
-    setEditingMaintId("");
-    setLinkingMaintenancePhotoId(item.id);
+    if (!transition.proceeded) return;
+
+    clearMaintForm();
+    setMaintForm(transition.nextState.maintForm);
+    setMaintItems(transition.nextState.maintItems);
+    setMaintPurchaseLinksDraft(transition.nextState.maintPurchaseLinksDraft);
+    setEditingMaintId(transition.nextState.editingMaintId);
+    setPendingSavedMaint(transition.nextState.pendingSavedMaint);
+    setLinkingMaintenancePhotoId(transition.nextState.linkingMaintenancePhotoId);
+    setMaintSaveError(transition.nextState.maintSaveError);
+    setMaintReturnTab(transition.nextState.maintReturnTab);
 
     setMenuTab("maint_new");
     showToast("정비사진을 정비등록에 반영했습니다. 나머지 항목을 입력해 주세요.", "info");
@@ -3508,6 +3645,10 @@ export default function App() {
   const editPurchase = (p: Purchase) => {
     setMenuTab("new");
     setLinkingReceiptPhotoId("");
+    purchaseRetryManagerRef.current.clear();
+    editingPurchaseBaseVersionRef.current = typeof p.row_version === "number" && Number.isFinite(p.row_version)
+      ? p.row_version
+      : null;
     setEditingPurchaseId(p.id);
     setPurchaseHeader({ date: p.date || "", vendor: p.vendor || "", warehouse: p.warehouse || "", image_urls: p.image_urls || (p.image_url ? [p.image_url] : []) });
     setRows((p.rows || []).map((r) => ({ ...r, id: String(r.id || uid()) })));
@@ -3807,17 +3948,20 @@ const purchasePriceHistoryMap = useMemo(
     const usedQty = numericValue(maintenancePurchaseLinkModal.usedQty);
     const maintenanceQty = numericValue(targetRow.qty);
     const editingIdentity = maintenancePurchaseLinkModal.editingLinkId;
+    const activeMaintId = editingMaintId || pendingSavedMaint?.id || "";
     const otherLinksForMaintenanceRow = maintPurchaseLinksDraft.filter((link) =>
       link.maintenance_row_id === targetRow.id && maintenancePurchaseLinkIdentity(link) !== editingIdentity
     );
-    const linkedQtyForRow = otherLinksForMaintenanceRow.reduce((sum, link) => sum + numericValue(link.used_qty), 0);
+    const linkedQtyForRow = fromQuantityMilli(
+      otherLinksForMaintenanceRow.reduce((sum, link) => sum + toQuantityMilli(link.used_qty), 0),
+    );
 
     const listedCandidate = maintenancePurchaseLinkCandidates.find((item) =>
       item.purchase.id === selectedPurchase.id &&
       String(item.row.id) === String(selectedPurchaseRow.id)
     );
     const committedForRemaining = maintenancePurchaseLinks.filter((link) =>
-      (!editingMaintId || link.maintenance_id !== editingMaintId) &&
+      (!activeMaintId || link.maintenance_id !== activeMaintId) &&
       link.purchase_id === selectedPurchase.id &&
       link.purchase_row_id === String(selectedPurchaseRow.id)
     );
@@ -3826,10 +3970,10 @@ const purchasePriceHistoryMap = useMemo(
       link.purchase_id === selectedPurchase.id &&
       link.purchase_row_id === String(selectedPurchaseRow.id)
     );
-    const consumedQty = [...committedForRemaining, ...draftForRemaining]
-      .reduce((sum, link) => sum + numericValue(link.used_qty), 0);
+    const consumedMilli = [...committedForRemaining, ...draftForRemaining]
+      .reduce((sum, link) => sum + toQuantityMilli(link.used_qty), 0);
     const remainingQty = listedCandidate?.remainingQty
-      ?? Math.max(0, numericValue(selectedPurchaseRow.qty) - consumedQty);
+      ?? fromQuantityMilli(Math.max(0, toQuantityMilli(selectedPurchaseRow.qty) - consumedMilli));
 
     const quantityValidation = validateMaintenancePurchaseLinkQuantity({
       usedQty,
@@ -3857,7 +4001,7 @@ const purchasePriceHistoryMap = useMemo(
 
     const nextLink: MaintenancePurchaseLink = {
       id: "",
-      maintenance_id: editingMaintId || "",
+      maintenance_id: activeMaintId,
       maintenance_row_id: targetRow.id,
       purchase_id: selectedPurchase.id,
       purchase_row_id: String(selectedPurchaseRow.id),
@@ -3912,6 +4056,12 @@ const purchasePriceHistoryMap = useMemo(
   );
 
   const applyMaintTemplate = (record: Maint) => {
+    if (
+      maintPurchaseLinksDraft.length > 0
+      && !window.confirm("기존 구매품목 연결이 초기화되고 선택한 정비 템플릿이 적용됩니다. 계속할까요?")
+    ) {
+      return;
+    }
     const next = buildMaintenanceTemplateData(record, uid);
     setMaintForm((prev) => ({
       ...prev,
@@ -3924,6 +4074,8 @@ const purchasePriceHistoryMap = useMemo(
       image_urls: prev.image_urls || [],
     }));
     setMaintItems(next.items);
+    setMaintPurchaseLinksDraft([]);
+    closeMaintPurchaseLinkModal();
     setMaintTemplateOpen(false);
     setMaintTemplateSearch("");
   };
@@ -3948,15 +4100,20 @@ const purchasePriceHistoryMap = useMemo(
     (maintForm.image_urls || []).length ||
     maintItems.some((item) => item.item || item.spec || item.qty || item.price || item.supply || item.vat || item.total) ||
     maintPurchaseLinksDraft.length ||
-    editingMaintId
+    editingMaintId ||
+    pendingSavedMaint
   );
 
   const clearMaintForm = () => {
+    maintUploadSessionRef.current.invalidate();
     setMaintForm({ date: getTodayKey(), warehouse: "", manager: "", title: "", detail: "", cost: "", image_urls: [] });
     setMaintItems([emptyMaintItem()]);
     setMaintPurchaseLinksDraft([]);
     closeMaintPurchaseLinkModal();
     setEditingMaintId("");
+    setPendingSavedMaint(null);
+    editingMaintBaseVersionRef.current = null;
+    maintRetryManagerRef.current.clear();
     setLinkingMaintenancePhotoId("");
     setMaintSaveError("");
     setMaintReturnTab("maint_list");
@@ -3977,6 +4134,16 @@ const purchasePriceHistoryMap = useMemo(
       if (Array.isArray(draft?.maintItems) && draft.maintItems.length) setMaintItems(draft.maintItems);
       if (Array.isArray(draft?.maintPurchaseLinks)) setMaintPurchaseLinksDraft(draft.maintPurchaseLinks.map(toMaintenancePurchaseLink));
       if (draft?.editingMaintId) setEditingMaintId(draft.editingMaintId);
+      if (draft?.pendingSavedMaint && typeof draft.pendingSavedMaint.id === "string" && draft.pendingSavedMaint.id) {
+        setPendingSavedMaint({
+          id: String(draft.pendingSavedMaint.id),
+          wasEditing: Boolean(draft.pendingSavedMaint.wasEditing),
+          activityLogged: Boolean(draft.pendingSavedMaint.activityLogged),
+          savedPayloadSignature: typeof draft.pendingSavedMaint.savedPayloadSignature === "string"
+            ? draft.pendingSavedMaint.savedPayloadSignature
+            : undefined,
+        });
+      }
       if (draft?.maintReturnTab === "maint_equipment") setMaintReturnTab("maint_equipment");
     } catch {
       clearMaintDraft();
@@ -4003,6 +4170,7 @@ const purchasePriceHistoryMap = useMemo(
         maintItems,
         maintPurchaseLinks: maintPurchaseLinksDraft,
         editingMaintId,
+        pendingSavedMaint,
         maintReturnTab,
         saved_at: new Date().toISOString(),
       }));
@@ -4010,7 +4178,7 @@ const purchasePriceHistoryMap = useMemo(
       // ignore
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [maintForm, maintItems, maintPurchaseLinksDraft, editingMaintId, maintReturnTab, maintDraftReady]);
+  }, [maintForm, maintItems, maintPurchaseLinksDraft, editingMaintId, pendingSavedMaint, maintReturnTab, maintDraftReady]);
 
   const syncMaintenancePurchaseLinks = async (maintenanceId: string, nextLinks: MaintenancePurchaseLink[]) => {
     const previousLinks = maintenancePurchaseLinks.filter((link) => link.maintenance_id === maintenanceId);
@@ -4078,123 +4246,216 @@ const purchasePriceHistoryMap = useMemo(
     setMaintSaving(true);
 
     try {
-      const validItems = validMaintItems;
-      const validRowIds = new Set(validItems.map((row) => row.id));
-      const invalidLinks = maintPurchaseLinksDraft.filter((link) => !validRowIds.has(link.maintenance_row_id));
-      if (invalidLinks.length) {
-        const message = "구매품목이 연결된 정비 행은 먼저 연결을 해제한 후 삭제하거나 품목을 변경하세요.";
-        setMaintSaveError(message);
-        alert(message);
+      if (isAtomicErpEnabled()) {
+        const isNewMaint = !editingMaintId;
+        const validItemIds = new Set(validMaintItems.map((row) => row.id));
+        const imageUrls = maintForm.image_urls || [];
+        const baseMaintPayload = {
+          date: maintForm.date || getTodayKey(),
+          warehouse: maintForm.warehouse || "",
+          manager: maintForm.manager || "",
+          title: maintForm.title || "",
+          detail: maintForm.detail || "",
+          cost: maintGrandTotal,
+          items: validMaintItems,
+          supplyTotal: maintSupplyTotal,
+          vatTotal: maintVatTotal,
+          total: maintGrandTotal,
+          image_url: imageUrls[0] || "",
+          image_urls: imageUrls,
+          ...maintenanceEquipmentFields(maintForm),
+        };
+        const draftLinksSignatureInput = maintPurchaseLinksDraft
+          .filter((link) => validItemIds.has(link.maintenance_row_id) && numericValue(link.used_qty) > 0)
+          .map((link) => ({
+            maintenance_row_id: link.maintenance_row_id,
+            purchase_id: link.purchase_id,
+            purchase_row_id: link.purchase_row_id,
+            used_qty: numericValue(link.used_qty),
+            unit_price_snapshot: numericValue(link.unit_price_snapshot),
+          }));
+
+        const retryEntry = maintRetryManagerRef.current.prepare({
+          userKey: userEmail || "anonymous",
+          payloadForHash: {
+            ...baseMaintPayload,
+            links: draftLinksSignatureInput,
+          },
+          fixedRecordId: editingMaintId || undefined,
+          createRecordId: uid,
+          prefix: "maint",
+        });
+        const targetMaintId = retryEntry.recordId;
+        const previousLinks = maintenancePurchaseLinks.filter((link) => link.maintenance_id === targetMaintId);
+        const normalizedDraftLinks = maintPurchaseLinksDraft
+          .filter((link) => validItemIds.has(link.maintenance_row_id) && numericValue(link.used_qty) > 0)
+          .map((link) => ({
+            ...link,
+            maintenance_id: targetMaintId,
+            used_qty: numericValue(link.used_qty),
+            unit_price_snapshot: numericValue(link.unit_price_snapshot),
+            maintenance_date_snapshot: maintForm.date || getTodayKey(),
+            maintenance_equipment_snapshot: maintForm.warehouse || "",
+            maintenance_title_snapshot: maintForm.title || "",
+          }));
+
+        const linkValidation = validateMaintenanceSaveLinks({
+          validItems: validMaintItems,
+          nextLinks: normalizedDraftLinks,
+          otherMaintenanceLinks: maintenancePurchaseLinks.filter((link) => link.maintenance_id !== targetMaintId),
+          purchases,
+        });
+        if (!linkValidation.valid) {
+          setMaintSaveError(linkValidation.message);
+          alert(linkValidation.message);
+          return;
+        }
+
+        const maintPayload = {
+          id: targetMaintId,
+          ...baseMaintPayload,
+        };
+
+        const atomicRes = await executeAtomicMaintenanceSaveRpc<Maint, MaintenancePurchaseLink>({
+          enabled: true,
+          maintDbPayload: maintPayload,
+          linksDbPayload: normalizedDraftLinks.map((link) => ({
+            ...(link.id ? { id: link.id } : {}),
+            maintenance_id: targetMaintId,
+            maintenance_row_id: link.maintenance_row_id,
+            purchase_id: link.purchase_id,
+            purchase_row_id: link.purchase_row_id,
+            item_name: link.item_name,
+            spec: link.spec,
+            used_qty: link.used_qty,
+            unit_price_snapshot: link.unit_price_snapshot,
+            purchase_date_snapshot: link.purchase_date_snapshot,
+            vendor_snapshot: link.vendor_snapshot,
+            maintenance_date_snapshot: link.maintenance_date_snapshot,
+            maintenance_equipment_snapshot: link.maintenance_equipment_snapshot,
+            maintenance_title_snapshot: link.maintenance_title_snapshot,
+          })),
+          isNew: isNewMaint,
+          expectedVersion: isNewMaint ? null : editingMaintBaseVersionRef.current,
+          requestId: retryEntry.requestId,
+          rpcSaveMaintenanceWithLinks: (args) => supabase.rpc("save_maintenance_with_links", args),
+          legacySave: async () => ({ ok: false, message: "disabled" }),
+        });
+
+        if (!atomicRes.ok) {
+          setMaintSaveError(atomicRes.message);
+          alert(atomicRes.message);
+          return;
+        }
+
+        const persistedMaint = (atomicRes.maintenance || maintPayload) as Maint;
+        const persistedLinks = (atomicRes.links || []).map(toMaintenancePurchaseLink);
+        setMaints((prev) => upsertMaintenanceInList(prev, persistedMaint));
+        setMaintenancePurchaseLinks((prev) => [
+          ...prev.filter((link) => link.maintenance_id !== targetMaintId),
+          ...persistedLinks,
+        ]);
+
+        let maintActivityLogFailed = false;
+        if (!retryEntry.activityLogged) {
+          let allLogsOk = await addActivityLog({
+            module: "정비",
+            action: isNewMaint ? "등록" : "수정",
+            target_id: targetMaintId,
+            target_title: `${persistedMaint.warehouse || "-"} / ${persistedMaint.title || "-"}`,
+            detail: `${persistedMaint.date || "-"} · ${money(Number(persistedMaint.total || 0))}원`,
+          });
+          const linkChanges = getMaintenancePurchaseLinkChanges(previousLinks, persistedLinks);
+          if (linkChanges.changed) {
+            if (linkChanges.added.length) {
+              const addedOk = await addActivityLog({
+                module: "정비",
+                action: "구매품목 연결",
+                target_id: targetMaintId,
+                target_title: linkChanges.added.map((link) => link.item_name).filter(Boolean).join(", ") || "구매품목",
+                detail: linkChanges.added.map((link) =>
+                  (link.vendor_snapshot || "거래처 미입력") + " · " + (link.item_name || "품목") + " · " + link.used_qty + " 사용"
+                ).join(" / "),
+              });
+              allLogsOk = allLogsOk && addedOk;
+            }
+            if (linkChanges.removed.length) {
+              const removedOk = await addActivityLog({
+                module: "정비",
+                action: "구매품목 연결 해제",
+                target_id: targetMaintId,
+                target_title: linkChanges.removed.map((link) => link.item_name).filter(Boolean).join(", ") || "구매품목",
+                detail: linkChanges.removed.map((link) =>
+                  (link.vendor_snapshot || "거래처 미입력") + " · " + (link.item_name || "품목") + " · " + link.used_qty + " 사용"
+                ).join(" / "),
+              });
+              allLogsOk = allLogsOk && removedOk;
+            }
+          }
+          if (allLogsOk) {
+            maintRetryManagerRef.current.markActivityLogged(retryEntry.requestId);
+          } else {
+            maintActivityLogFailed = true;
+          }
+        }
+        if (linkingMaintenancePhotoId) {
+          await markMaintenancePhotoProcessed(linkingMaintenancePhotoId);
+          setLinkingMaintenancePhotoId("");
+        }
+
+        clearMaintForm();
+        showToast(
+          maintActivityLogFailed
+            ? (isNewMaint ? "정비내역을 저장했습니다. (작업로그 기록에 실패했습니다.)" : "정비내역을 수정했습니다. (작업로그 기록에 실패했습니다.)")
+            : (isNewMaint ? "정비내역을 저장했습니다." : "정비내역을 수정했습니다."),
+        );
+        setMenuTab(canAccessTab(maintReturnTab) ? maintReturnTab : "maint_list");
         return;
       }
 
-      const nextLinks = maintPurchaseLinksDraft.map((link) => ({
-        ...link,
-        maintenance_id: editingMaintId || "",
-        maintenance_date_snapshot: maintForm.date || getTodayKey(),
-        maintenance_equipment_snapshot: maintForm.warehouse || "",
-        maintenance_title_snapshot: maintForm.title || "",
-      }));
-      const changedLinkedItems = nextLinks.filter((link) => {
-        const maintenanceRow = validItems.find((row) => row.id === link.maintenance_row_id);
-        if (!maintenanceRow) return false;
-        return normalizePurchasePriceText(maintenanceRow.item)
-          !== normalizePurchasePriceText(link.item_name);
-      });
-      if (changedLinkedItems.length) {
-        const message = "구매품목이 연결된 정비 행의 품목명은 변경할 수 없습니다. 규격은 달라도 연결할 수 있습니다.";
-        setMaintSaveError(message);
-        alert(message);
-        return;
-      }
-      const rowUsage = new Map<string, number>();
-      nextLinks.forEach((link) => {
-        rowUsage.set(link.maintenance_row_id, (rowUsage.get(link.maintenance_row_id) || 0) + numericValue(link.used_qty));
-      });
-      for (const row of validItems) {
-        const linkedQty = rowUsage.get(row.id) || 0;
-        if (linkedQty > numericValue(row.qty)) {
-          const message = `${row.item || "정비 품목"}의 구매 연결수량(${linkedQty})이 정비 수량(${numericValue(row.qty)})을 초과합니다.`;
-          setMaintSaveError(message);
-          alert(message);
-          return;
-        }
-      }
-
-      const otherMaintenanceLinks = maintenancePurchaseLinks.filter((link) => link.maintenance_id !== (editingMaintId || "__new__"));
-      const purchaseUsage = new Map<string, number>();
-      [...otherMaintenanceLinks, ...nextLinks].forEach((link) => {
-        const key = `${link.purchase_id}\u001f${link.purchase_row_id}`;
-        purchaseUsage.set(key, (purchaseUsage.get(key) || 0) + numericValue(link.used_qty));
-      });
-      for (const [key, usedQty] of purchaseUsage.entries()) {
-        const [purchaseId, purchaseRowId] = key.split("\u001f");
-        const purchase = purchases.find((item) => item.id === purchaseId);
-        const purchaseRow = purchase?.rows.find((row) => String(row.id) === purchaseRowId);
-        if (!purchase || !purchaseRow) {
-          const message = "연결된 구매 품목을 찾지 못했습니다. 구매내역을 확인한 후 다시 저장하세요.";
-          setMaintSaveError(message);
-          alert(message);
-          return;
-        }
-        if (usedQty > numericValue(purchaseRow.qty)) {
-          const message = `${purchaseRow.item || "구매 품목"}의 정비 연결수량(${usedQty})이 구매수량(${numericValue(purchaseRow.qty)})을 초과합니다.`;
-          setMaintSaveError(message);
-          alert(message);
-          return;
-        }
-      }
-
-      const wasEditing = Boolean(editingMaintId);
-      const payload = {
-        id: editingMaintId || uid(),
-        ...maintForm,
-        ...maintenanceEquipmentFields(maintForm),
-        date: maintForm.date || getTodayKey(),
-        image_url: (maintForm.image_urls || [])[0] || "",
-        image_urls: maintForm.image_urls || [],
-        items: validItems,
+      const saveResult = await executeMaintenanceSave({
+        editingMaintId,
+        pendingSaved: pendingSavedMaint,
+        maintForm,
+        equipmentFields: maintenanceEquipmentFields(maintForm),
+        validItems: validMaintItems,
+        maintPurchaseLinksDraft,
+        maintenancePurchaseLinks,
+        purchases,
         supplyTotal: maintSupplyTotal,
         vatTotal: maintVatTotal,
         total: maintGrandTotal,
-        cost: Number(maintGrandTotal || maintForm.cost || 0),
-      };
-
-      const { error } = await maintenanceService.saveMaintenance(payload);
-      if (error) {
-        const message = `정비 저장 실패: ${error.message}`;
-        setMaintSaveError(message);
-        alert(message);
-        return;
-      }
-
-      setMaints((prev) => (editingMaintId ? prev.map((m) => (m.id === editingMaintId ? payload : m)) : [payload, ...prev]));
-
-      const linksSaved = await syncMaintenancePurchaseLinks(payload.id, nextLinks);
-      if (!linksSaved) {
-        const message = "정비는 저장되었지만 구매품목 연결 저장에 실패했습니다. 연결을 확인한 후 다시 저장하세요.";
-        setMaintSaveError(message);
-        return;
-      }
-
-      await addActivityLog({
-        module: "정비",
-        action: editingMaintId ? "수정" : "등록",
-        target_id: payload.id,
-        target_title: payload.title || "",
-        detail: `${payload.date || "-"} · ${payload.warehouse || "-"} · ${money(payload.cost)}원`,
+        today: getTodayKey(),
+        linkingMaintenancePhotoId,
+        createId: uid,
+        saveMaintenance: (payload) => maintenanceService.saveMaintenance(payload),
+        onMaintenanceSaved: (payload, savedPending) => {
+          setPendingSavedMaint(savedPending);
+          setMaints((prev) => upsertMaintenanceInList(prev, payload));
+        },
+        syncPurchaseLinks: (maintenanceId, nextLinks) => syncMaintenancePurchaseLinks(maintenanceId, nextLinks),
+        addActivityLog,
+        onActivityLogged: (loggedPending) => setPendingSavedMaint(loggedPending),
+        markMaintenancePhotoProcessed,
+        formatMoney: money,
       });
 
+      if (!saveResult.ok) {
+        setMaintSaveError(saveResult.message);
+        if (saveResult.alertUser) alert(saveResult.message);
+        return;
+      }
+
       if (linkingMaintenancePhotoId) {
-        await markMaintenancePhotoProcessed(linkingMaintenancePhotoId);
         setLinkingMaintenancePhotoId("");
       }
 
       clearMaintForm();
-      showToast(wasEditing ? "정비내역을 수정했습니다." : "정비내역을 저장했습니다.");
+      showToast(saveResult.wasEditing ? "정비내역을 수정했습니다." : "정비내역을 저장했습니다.");
       setMenuTab(canAccessTab(maintReturnTab) ? maintReturnTab : "maint_list");
-    } catch (error: any) {
-      const message = error?.message ? `정비 저장 중 오류: ${error.message}` : "정비 저장 중 알 수 없는 오류가 발생했습니다.";
+    } catch (error: unknown) {
+      const errMsg = error instanceof Error ? error.message : "";
+      const message = errMsg ? `정비 저장 중 오류: ${errMsg}` : "정비 저장 중 알 수 없는 오류가 발생했습니다.";
       setMaintSaveError(message);
       alert(message);
     } finally {
@@ -4235,8 +4496,13 @@ const purchasePriceHistoryMap = useMemo(
 
     setMenuTab("maint_new");
     setMaintSaveError("");
+    maintUploadSessionRef.current.invalidate();
+    closeMaintPurchaseLinkModal();
     clearMaintDraft();
     setLinkingMaintenancePhotoId("");
+    setPendingSavedMaint(null);
+    maintRetryManagerRef.current.clear();
+    editingMaintBaseVersionRef.current = typeof m.row_version === "number" && Number.isFinite(m.row_version) ? m.row_version : null;
     setEditingMaintId(m.id);
     setMaintForm({
       ...editData.form,
@@ -4248,15 +4514,38 @@ const purchasePriceHistoryMap = useMemo(
 
   const registerEquipmentMaintenance = (item: EquipmentItem) => {
     if (!canCreateRecords || !canAccessTab("maint_new") || maintSavingRef.current) return;
-    if (hasMaintFormValue() && !window.confirm("작성 중인 정비등록 내용을 초기화하고 이 설비의 정비를 등록할까요?")) return;
-    clearMaintForm();
     const warehouse = warehouses.find(row => row.id === item.warehouse_id);
-    setMaintForm({
-      date: getTodayKey(), warehouse: warehouse ? `${warehouse.group} / ${warehouse.name}` : "", manager: "",
-      title: `${item.name} 정비`, detail: "", cost: "", image_urls: [],
-      equipment_item_id: item.id, equipment_work_type: "repair", equipment_vendor: "", equipment_cycle_included: false,
+    const transition = prepareNewMaintenanceEntry({
+      hasUnsavedOrPending: hasMaintFormValue(),
+      pendingSavedMaint,
+      confirmReplace: (message) => window.confirm(message),
+      confirmMessage: "작성 중인 정비등록 내용을 초기화하고 이 설비의 정비를 등록할까요?",
+      nextForm: {
+        date: getTodayKey(),
+        warehouse: warehouse ? `${warehouse.group} / ${warehouse.name}` : "",
+        manager: "",
+        title: `${item.name} 정비`,
+        detail: "",
+        cost: "",
+        image_urls: [],
+        equipment_item_id: item.id,
+        equipment_work_type: "repair",
+        equipment_vendor: "",
+        equipment_cycle_included: false,
+      },
+      nextItems: [emptyMaintItem()],
+      returnTab: "maint_equipment",
     });
-    setMaintReturnTab("maint_equipment");
+    if (!transition.proceeded) return;
+    clearMaintForm();
+    setMaintForm(transition.nextState.maintForm);
+    setMaintItems(transition.nextState.maintItems);
+    setMaintPurchaseLinksDraft(transition.nextState.maintPurchaseLinksDraft);
+    setEditingMaintId(transition.nextState.editingMaintId);
+    setPendingSavedMaint(transition.nextState.pendingSavedMaint);
+    setLinkingMaintenancePhotoId(transition.nextState.linkingMaintenancePhotoId);
+    setMaintSaveError(transition.nextState.maintSaveError);
+    setMaintReturnTab(transition.nextState.maintReturnTab);
     setMenuTab("maint_new");
   };
 
@@ -4272,18 +4561,33 @@ const purchasePriceHistoryMap = useMemo(
     }
     if (!confirm("구매내역을 휴지통으로 이동할까요?")) return;
 
-    const ok = await moveToTrash({
-      source_table: "purchases",
+    const trashRes = await executeAtomicMoveToTrash({
+      enabled: isAtomicErpEnabled(),
+      sourceTable: "purchases",
       module: "구매",
-      record_id: id,
+      recordId: id,
       title: `${target.vendor || "-"} / ${getPurchaseItemSummary(target)}`,
       detail: `${target.date || "-"} · ${target.warehouse || "-"} · ${money(target.total)}원`,
-      data: fromPurchase(target),
+      rpcMoveToTrash: (args) => supabase.rpc("move_record_to_trash_atomic", args),
+      legacyMoveToTrash: async () => {
+        const ok = await moveToTrash({
+          source_table: "purchases",
+          module: "구매",
+          record_id: id,
+          title: `${target.vendor || "-"} / ${getPurchaseItemSummary(target)}`,
+          detail: `${target.date || "-"} · ${target.warehouse || "-"} · ${money(target.total)}원`,
+          data: fromPurchase(target),
+        });
+        if (!ok) return { ok: false, message: "" };
+        const { error } = await purchaseService.deletePurchaseRecord(id);
+        if (error) return { ok: false, message: `구매 삭제 실패: ${error.message}` };
+        return { ok: true };
+      },
     });
-    if (!ok) return;
-
-    const { error } = await purchaseService.deletePurchaseRecord(id);
-    if (error) return alert(`구매 삭제 실패: ${error.message}`);
+    if (!trashRes.ok) {
+      if (trashRes.message) alert(trashRes.message);
+      return;
+    }
     setPurchases((prev) => prev.filter((p) => p.id !== id));
     await addActivityLog({ module: "구매", action: "휴지통 이동", target_id: id, target_title: target.vendor || "", detail: getPurchaseItemSummary(target) });
   };
@@ -4296,30 +4600,46 @@ const purchasePriceHistoryMap = useMemo(
     if (linkedRowsError) return alert(`정비 구매연결 확인 실패: ${linkedRowsError.message}`);
     if (!confirm("정비내역을 휴지통으로 이동할까요?")) return;
 
-    const ok = await moveToTrash({
-      source_table: "maints",
+    const trashRes = await executeAtomicMoveToTrash({
+      enabled: isAtomicErpEnabled(),
+      sourceTable: "maints",
       module: "정비",
-      record_id: id,
+      recordId: id,
       title: target.title || "",
       detail: `${target.date || "-"} · ${target.warehouse || "-"}`,
-      data: {
-        ...target,
-        __maintenance_purchase_links: (linkedRows || []).map(toMaintenancePurchaseLink),
+      rpcMoveToTrash: (args) => supabase.rpc("move_record_to_trash_atomic", args),
+      legacyMoveToTrash: async () => {
+        const ok = await moveToTrash({
+          source_table: "maints",
+          module: "정비",
+          record_id: id,
+          title: target.title || "",
+          detail: `${target.date || "-"} · ${target.warehouse || "-"}`,
+          data: {
+            ...target,
+            __maintenance_purchase_links: (linkedRows || []).map(toMaintenancePurchaseLink),
+          },
+        });
+        if (!ok) return { ok: false, message: "" };
+
+        if ((linkedRows || []).length) {
+          const { error: linkDeleteError } = await maintenancePurchaseLinkService.deleteForMaintenance(id);
+          if (linkDeleteError) return { ok: false, message: `정비 구매연결 삭제 실패: ${linkDeleteError.message}` };
+        }
+
+        const { error } = await maintenanceService.deleteMaintenance(id);
+        if (error) {
+          if ((linkedRows || []).length) {
+            await maintenancePurchaseLinkService.restoreRawLinks(linkedRows || []);
+          }
+          return { ok: false, message: `정비 삭제 실패: ${error.message}` };
+        }
+        return { ok: true };
       },
     });
-    if (!ok) return;
-
-    if ((linkedRows || []).length) {
-      const { error: linkDeleteError } = await maintenancePurchaseLinkService.deleteForMaintenance(id);
-      if (linkDeleteError) return alert(`정비 구매연결 삭제 실패: ${linkDeleteError.message}`);
-    }
-
-    const { error } = await maintenanceService.deleteMaintenance(id);
-    if (error) {
-      if ((linkedRows || []).length) {
-        await maintenancePurchaseLinkService.restoreRawLinks(linkedRows || []);
-      }
-      return alert(`정비 삭제 실패: ${error.message}`);
+    if (!trashRes.ok) {
+      if (trashRes.message) alert(trashRes.message);
+      return;
     }
     setMaints((prev) => prev.filter((m) => m.id !== id));
     setMaintenancePurchaseLinks((prev) => prev.filter((link) => link.maintenance_id !== id));
@@ -4449,9 +4769,9 @@ const purchasePriceHistoryMap = useMemo(
     target_id?: string;
     target_title?: string;
     detail?: string;
-  }) => {
+  }): Promise<boolean> => {
     try {
-      await supabase.from("activity_logs").insert({
+      const { error } = await supabase.from("activity_logs").insert({
         id: uid(),
         module,
         action,
@@ -4462,8 +4782,14 @@ const purchasePriceHistoryMap = useMemo(
         user_role: currentRole,
         created_at: new Date().toISOString(),
       });
+      if (error) {
+        console.error("activity log failed", error);
+        return false;
+      }
+      return true;
     } catch (error) {
       console.error("activity log failed", error);
+      return false;
     }
   };
 
@@ -4591,7 +4917,9 @@ const purchasePriceHistoryMap = useMemo(
     todayKey: getTodayKey,
     createId: uid,
     money,
-    addActivityLog,
+    addActivityLog: async (record) => {
+      await addActivityLog(record);
+    },
     showToast: (message) => showToast(message),
     moveToTrash,
     uploadTools: {
@@ -4605,29 +4933,38 @@ const purchasePriceHistoryMap = useMemo(
     if (!isAdmin) return alert("관리자만 복구할 수 있습니다.");
     if (!confirm(`${record.title || record.module} 항목을 복구할까요?`)) return;
 
-    const restoreData = record.source_table === "maints" && record.data && typeof record.data === "object"
-      ? { ...record.data }
-      : record.data;
-    const maintenanceLinks: MaintenancePurchaseLink[] = record.source_table === "maints" && restoreData && Array.isArray(restoreData.__maintenance_purchase_links)
-      ? restoreData.__maintenance_purchase_links.map((link: any) => toMaintenancePurchaseLink(link))
-      : [];
-    if (restoreData && typeof restoreData === "object") delete restoreData.__maintenance_purchase_links;
+    const restoreRes = await executeAtomicRestoreFromTrash({
+      enabled: isAtomicErpEnabled(),
+      trashId: record.id,
+      rpcRestoreFromTrash: (args) => supabase.rpc("restore_deleted_record_atomic", args),
+      legacyRestoreFromTrash: async () => {
+        const restoreData = record.source_table === "maints" && record.data && typeof record.data === "object"
+          ? { ...record.data }
+          : record.data;
+        const maintenanceLinks: MaintenancePurchaseLink[] = record.source_table === "maints" && restoreData && Array.isArray(restoreData.__maintenance_purchase_links)
+          ? restoreData.__maintenance_purchase_links.map((link: unknown) => toMaintenancePurchaseLink(link))
+          : [];
+        if (restoreData && typeof restoreData === "object") delete restoreData.__maintenance_purchase_links;
 
-    const { error: restoreError } = record.source_table === "maints"
-      ? await maintenanceService.restoreMaintenance(restoreData)
-      : await supabase.from(record.source_table).upsert(restoreData);
-    if (restoreError) return alert(`복구 실패: ${restoreError.message}`);
+        const { error: restoreError } = record.source_table === "maints"
+          ? await maintenanceService.restoreMaintenance(restoreData)
+          : await supabase.from(record.source_table).upsert(restoreData);
+        if (restoreError) return { ok: false, message: `복구 실패: ${restoreError.message}` };
 
-    if (record.source_table === "maints" && maintenanceLinks.length) {
-      const { error: linkRestoreError } = await maintenancePurchaseLinkService.restoreMaintenanceLinks(record.record_id, maintenanceLinks);
-      if (linkRestoreError) {
-        await maintenanceService.deleteMaintenance(record.record_id);
-        return alert(`정비는 복구되었지만 구매연결 복구에 실패했습니다: ${linkRestoreError.message}`);
-      }
-    }
+        if (record.source_table === "maints" && maintenanceLinks.length) {
+          const { error: linkRestoreError } = await maintenancePurchaseLinkService.restoreMaintenanceLinks(record.record_id, maintenanceLinks);
+          if (linkRestoreError) {
+            await maintenanceService.deleteMaintenance(record.record_id);
+            return { ok: false, message: `정비는 복구되었지만 구매연결 복구에 실패했습니다: ${linkRestoreError.message}` };
+          }
+        }
 
-    const { error: deleteTrashError } = await supabase.from("deleted_records").delete().eq("id", record.id);
-    if (deleteTrashError) return alert(`휴지통 정리 실패: ${deleteTrashError.message}`);
+        const { error: deleteTrashError } = await supabase.from("deleted_records").delete().eq("id", record.id);
+        if (deleteTrashError) return { ok: false, message: `휴지통 정리 실패: ${deleteTrashError.message}` };
+        return { ok: true };
+      },
+    });
+    if (!restoreRes.ok) return alert(restoreRes.message);
 
     await addActivityLog({
       module: record.module,
@@ -4661,17 +4998,6 @@ const purchasePriceHistoryMap = useMemo(
     await loadDeletedRecords();
   };
 
-  const fetchBackupTable = async (table: string, orderColumn = "id") => {
-    const { data, error } = await fetchAllRows(table, orderColumn, 1000, false);
-
-    if (error) {
-      console.error(`backup ${table} failed`, error);
-      throw new Error(`${table} 전체자료 조회 실패: ${error.message}`);
-    }
-
-    return data || [];
-  };
-
   const downloadTextFile = (fileName: string, content: string, type = "application/json") => {
     const blob = new Blob([content], { type });
     const url = URL.createObjectURL(blob);
@@ -4691,112 +5017,18 @@ const purchasePriceHistoryMap = useMemo(
     setBackupSaving(true);
 
     try {
-      const [
-        backupVendors,
-        backupGroups,
-        backupWarehouses,
-        backupItems,
-        backupPurchases,
-        backupMaints,
-        backupEquipmentItems,
-        backupEquipmentHistory,
-        backupEquipmentSettings,
-        backupMaintenancePurchaseLinks,
-        backupCardUses,
-        backupReceiptPhotos,
-        backupMaintenancePhotos,
-        backupMaintenanceSchedules,
-        backupVendorAccounts,
-        backupPermits,
-        backupUpdateNotices,
-        backupSiteNotices,
-        backupUserPermissions,
-        backupActivityLogs,
-        backupDeletedRecords,
-      ] = await Promise.all([
-        fetchBackupTable("vendors", "code"),
-        fetchBackupTable("warehouse_groups", "code"),
-        fetchBackupTable("warehouses", "code"),
-        fetchBackupTable("items", "code"),
-        fetchBackupTable("purchases", "date"),
-        fetchBackupTable("maints", "date"),
-        fetchBackupTable("maintenance_equipment_items", "sort_order"),
-        fetchBackupTable("maintenance_equipment_history", "source_rank"),
-        fetchBackupTable("maintenance_equipment_settings", "id"),
-        fetchBackupTable("maintenance_purchase_links", "created_at"),
-        fetchBackupTable("card_uses", "date"),
-        fetchBackupTable("receipt_photos", "receipt_date"),
-        fetchBackupTable("maintenance_photos", "maint_date"),
-        fetchBackupTable("maintenance_schedules", "schedule_date"),
-        fetchBackupTable("vendor_accounts", "vendor_name"),
-        fetchBackupTable("permit_renewals", "expiry_date"),
-        fetchBackupTable("update_notices", "notice_date"),
-        fetchBackupTable("site_notices", "notice_date"),
-        fetchBackupTable("user_permissions", "email"),
-        fetchBackupTable("activity_logs", "created_at"),
-        fetchBackupTable("deleted_records", "deleted_at"),
-      ]);
-
-      const backup: BackupExport = {
-        exported_at: new Date().toISOString(),
-        exported_by: userEmail || "",
-        record_counts: {
-          vendors: backupVendors.length,
-          warehouse_groups: backupGroups.length,
-          warehouses: backupWarehouses.length,
-          items: backupItems.length,
-          purchases: backupPurchases.length,
-          maints: backupMaints.length,
-          maintenance_equipment_items: backupEquipmentItems.length,
-          maintenance_equipment_history: backupEquipmentHistory.length,
-          maintenance_equipment_settings: backupEquipmentSettings.length,
-          maintenance_purchase_links: backupMaintenancePurchaseLinks.length,
-          card_uses: backupCardUses.length,
-          receipt_photos: backupReceiptPhotos.length,
-          maintenance_photos: backupMaintenancePhotos.length,
-          maintenance_schedules: backupMaintenanceSchedules.length,
-          vendor_accounts: backupVendorAccounts.length,
-          permit_renewals: backupPermits.length,
-          update_notices: backupUpdateNotices.length,
-          site_notices: backupSiteNotices.length,
-          user_permissions: backupUserPermissions.length,
-          activity_logs: backupActivityLogs.length,
-          deleted_records: backupDeletedRecords.length,
-        },
-        vendors: backupVendors as Vendor[],
-        warehouse_groups: backupGroups as Group[],
-        warehouses: backupWarehouses as Warehouse[],
-        items: backupItems as Item[],
-        purchases: (backupPurchases as any[]).map(toPurchase),
-        maints: backupMaints as Maint[],
-        maintenance_equipment_items: backupEquipmentItems,
-        maintenance_equipment_history: backupEquipmentHistory,
-        maintenance_equipment_settings: backupEquipmentSettings,
-        maintenance_purchase_links: (backupMaintenancePurchaseLinks as any[]).map(toMaintenancePurchaseLink),
-        card_uses: backupCardUses as CardUse[],
-        receipt_photos: backupReceiptPhotos as ReceiptPhoto[],
-        maintenance_photos: backupMaintenancePhotos as MaintenancePhoto[],
-        maintenance_schedules: backupMaintenanceSchedules as MaintenanceSchedule[],
-        vendor_accounts: backupVendorAccounts as VendorAccount[],
-        permits: backupPermits as PermitRenewal[],
-        update_notices: backupUpdateNotices as UpdateNotice[],
-        site_notices: backupSiteNotices as SiteNotice[],
-        user_permissions: backupUserPermissions as UserPermission[],
-        activity_logs: backupActivityLogs as ActivityLog[],
-        deleted_records: backupDeletedRecords as DeletedRecord[],
-      };
-
+      const snapshot = await fetchFullBackupSnapshot(supabase, userEmail || "");
       const fileName = `ERP_전체백업_${getTodayKey()}_${new Date().toTimeString().slice(0, 5).replace(":", "")}.json`;
-      downloadTextFile(fileName, JSON.stringify(backup, null, 2));
+      downloadTextFile(fileName, JSON.stringify(snapshot, null, 2));
 
       await addActivityLog({
         module: "백업",
         action: "전체백업 다운로드",
         target_title: fileName,
-        detail: `구매 ${backup.purchases.length}건 · 정비 ${backup.maints.length}건 · 카드 ${backup.card_uses.length}건 · 휴지통 ${backup.deleted_records.length}건`,
+        detail: `총 ${Object.keys(snapshot.record_counts).length}개 테이블 · 구매 ${snapshot.record_counts.purchases || 0}건 · 정비 ${snapshot.record_counts.maints || 0}건 · 배차 ${snapshot.record_counts.dispatch_orders || 0}건 · 유류 ${snapshot.record_counts.fuel_records || 0}건 · 휴지통 ${snapshot.record_counts.deleted_records || 0}건`,
       });
 
-      showToast("전체 백업 파일을 다운로드했습니다.");
+      showToast(`전체 백업 파일(${Object.keys(snapshot.record_counts).length}개 업무 테이블)을 다운로드했습니다.`);
     } catch (error: any) {
       alert(error?.message || "전체백업 중 오류가 발생했습니다. 백업 파일은 생성하지 않았습니다.");
     } finally {
@@ -6674,6 +6906,7 @@ const purchasePriceHistoryMap = useMemo(
 
         {menuTab === "backup_permissions" && (
           <BackupPermissionPage
+            isAdmin={isAdmin}
             purchases={purchases}
             maints={maints}
             cardUses={cardUses}
@@ -7088,7 +7321,9 @@ const purchasePriceHistoryMap = useMemo(
               editMaint(record);
               setMaintReturnTab("maint_equipment");
             }}
-            log={addActivityLog}
+            log={async (activity) => {
+              await addActivityLog(activity);
+            }}
             showToast={showToast}
             todayKey={getTodayKey()}
           />
@@ -8424,24 +8659,14 @@ function SiteNoticePage({
 
 
 function BackupPermissionPage({
+  isAdmin,
   purchases,
   maints,
   cardUses,
-  vendors,
-  groups,
-  warehouses,
-  items,
-  permits,
-  vendorAccounts,
-  maintenancePurchaseLinks,
-  receiptPhotos,
-  maintenancePhotos,
   maintenanceSchedules,
   purchaseDraft,
   maintenanceDraft,
   cardDraft,
-  updateNotices,
-  siteNotices,
   userPermissions,
   activityLogs,
   deletedRecords,
@@ -8462,7 +8687,6 @@ function BackupPermissionPage({
   loadDeletedRecords,
   backupSaving,
   exportFullBackup,
-  equipmentBackup,
   equipmentBackupReady,
   equipmentBackupError,
   reloadEquipmentBackup,
@@ -8471,6 +8695,20 @@ function BackupPermissionPage({
 }: any) {
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restoreBusy, setRestoreBusy] = useState(false);
+  const [attachmentRestoreBusy, setAttachmentRestoreBusy] = useState(false);
+  const [attachmentRestoreProgress, setAttachmentRestoreProgress] = useState<{
+    current: number;
+    total: number;
+    label: string;
+  } | null>(null);
+  type BackupDirHandle = {
+    name?: string;
+    getDirectoryHandle: (name: string) => Promise<BackupDirHandle>;
+    getFileHandle: (name: string) => Promise<{ getFile: () => Promise<File> }>;
+  };
+  const [attachmentRestoreDirHandle, setAttachmentRestoreDirHandle] = useState<BackupDirHandle | null>(null);
+  const [attachmentRestorePreview, setAttachmentRestorePreview] = useState<AttachmentRestorePreview | null>(null);
+  const [attachmentRestoreResult, setAttachmentRestoreResult] = useState<AttachmentRestoreSummary | null>(null);
   const [attachmentBackupBusy, setAttachmentBackupBusy] = useState(false);
   const [attachmentBackupProgress, setAttachmentBackupProgress] = useState("");
   const [storageCleanupBusy, setStorageCleanupBusy] = useState(false);
@@ -8486,80 +8724,6 @@ function BackupPermissionPage({
     candidateBytes: number;
     checkedAt: string;
   } | null>(null);
-
-  const backupPayload = {
-    backup_version: "taemyung-erp-v1",
-    exported_at: new Date().toISOString(),
-    data: {
-      ...equipmentBackup,
-      purchases,
-      maints,
-      maintenancePurchaseLinks,
-      cardUses,
-      vendors,
-      groups,
-      warehouses,
-      items,
-      permits,
-      vendorAccounts,
-      receiptPhotos,
-      maintenancePhotos,
-      maintenanceSchedules,
-      activeDrafts: {
-        purchase: purchaseDraft,
-        maintenance: maintenanceDraft,
-        card: cardDraft,
-      },
-      updateNotices,
-      siteNotices,
-      userPermissions,
-      activityLogs,
-      deletedRecords,
-    },
-  };
-
-  const collectAttachmentReferences = () => {
-    const attachmentMap = new Map<string, { url: string; references: string[] }>();
-    const visitBackupValue = (value: any, path: string) => {
-      if (typeof value === "string") {
-        const text = value.trim();
-        if (/^https?:\/\//i.test(text) && text.includes("/storage/v1/object/")) {
-          const key = text.replace(/\?erp_file=audio(?:&.*)?$/i, "");
-          const existing = attachmentMap.get(key);
-          if (existing) {
-            if (!existing.references.includes(path)) existing.references.push(path);
-          } else {
-            attachmentMap.set(key, { url: text, references: [path] });
-          }
-        }
-        return;
-      }
-      if (Array.isArray(value)) {
-        value.forEach((item, index) => visitBackupValue(item, `${path}[${index}]`));
-        return;
-      }
-      if (value && typeof value === "object") {
-        Object.entries(value).forEach(([key, item]) => visitBackupValue(item, path ? `${path}.${key}` : key));
-      }
-    };
-
-    visitBackupValue(backupPayload.data, "data");
-    return attachmentMap;
-  };
-
-  const getStorageObjectKey = (url: string) => {
-    try {
-      const pathName = decodeURIComponent(new URL(url).pathname);
-      const markers = ["/storage/v1/object/public/", "/storage/v1/object/sign/", "/storage/v1/object/authenticated/"];
-      for (const marker of markers) {
-        const markerIndex = pathName.indexOf(marker);
-        if (markerIndex >= 0) return pathName.slice(markerIndex + marker.length).replace(/^\/+/, "");
-      }
-    } catch {
-      return "";
-    }
-    return "";
-  };
 
   const formatStorageSize = (bytes: number) => {
     if (!bytes) return "0B";
@@ -8585,23 +8749,25 @@ function BackupPermissionPage({
     anchor.remove();
   };
 
-  const downloadJsonBackup = () => {
-    if (!equipmentBackupReady) return alert(equipmentBackupError || "설비현황 자료를 불러온 후 백업해주세요.");
-    const blob = new Blob([JSON.stringify(backupPayload, null, 2)], { type: "application/json;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `taemyung_erp_backup_${todayText()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const downloadJsonBackup = async () => {
+    if (backupSaving || attachmentBackupBusy) return;
+    try {
+      const snapshot = await fetchFullBackupSnapshot(supabase, "");
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `taemyung_erp_backup_${todayText()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`전체 백업(총 ${Object.keys(snapshot.record_counts).length}개 업무 테이블)을 다운로드했습니다.`);
+    } catch (error: any) {
+      alert(error?.message || "전체 백업 조회 중 오류가 발생했습니다.");
+    }
   };
 
   const downloadBackupWithAttachments = async () => {
-    if (!equipmentBackupReady) return alert(equipmentBackupError || "설비현황 자료를 불러온 후 백업해주세요.");
     if (attachmentBackupBusy || backupSaving) return;
-
-    const attachmentMap = collectAttachmentReferences();
-    const attachments = Array.from(attachmentMap.values());
 
     const picker = (window as any).showDirectoryPicker;
     if (typeof picker !== "function") {
@@ -8609,17 +8775,38 @@ function BackupPermissionPage({
       return;
     }
 
-    if (!confirm(`복구용 JSON과 첨부파일 ${attachments.length}개를 선택한 폴더에 백업할까요?`)) return;
+    setAttachmentBackupBusy(true);
+    setAttachmentBackupProgress("DB 최신 전체자료 조회 중...");
+
+    let snapshot;
+    let attachments;
+    try {
+      snapshot = await fetchFullBackupSnapshot(supabase, "");
+      attachments = Array.from(collectAllAttachmentReferences(snapshot.data).values());
+    } catch (error: any) {
+      setAttachmentBackupBusy(false);
+      setAttachmentBackupProgress("");
+      alert(error?.message || "DB 최신 전체자료 조회에 실패하여 백업을 중단했습니다.");
+      return;
+    }
+
+    const totalTableCount = Object.keys(snapshot.record_counts).length;
+    if (!confirm(`DB 최신 전체자료(${totalTableCount}개 테이블)와 첨부파일 ${attachments.length}개(유류 영수증 포함)를 선택한 폴더에 백업할까요?`)) {
+      setAttachmentBackupBusy(false);
+      setAttachmentBackupProgress("");
+      return;
+    }
 
     let selectedDirectory: any;
     try {
       selectedDirectory = await picker.call(window, { mode: "readwrite", startIn: "downloads" });
     } catch (error: any) {
+      setAttachmentBackupBusy(false);
+      setAttachmentBackupProgress("");
       if (error?.name !== "AbortError") alert(error?.message || "백업 폴더를 열 수 없습니다.");
       return;
     }
 
-    setAttachmentBackupBusy(true);
     setAttachmentBackupProgress("백업 폴더 준비 중...");
 
     try {
@@ -8638,81 +8825,42 @@ function BackupPermissionPage({
       await writeHandle(
         backupDirectory,
         "ERP_전체백업.json",
-        new Blob([JSON.stringify(backupPayload, null, 2)], { type: "application/json;charset=utf-8" })
+        new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json;charset=utf-8" })
       );
 
-      const usedNames = new Set<string>();
-      const manifest: Array<{
-        file_name: string;
-        original_url: string;
-        references: string[];
-        size_bytes: number;
-        status: "saved" | "failed";
-        error?: string;
-      }> = [];
-
-      for (let index = 0; index < attachments.length; index += 1) {
-        const attachment = attachments[index];
-        setAttachmentBackupProgress(`첨부파일 저장 ${index + 1}/${attachments.length}`);
-
-        let originalName = `attachment-${String(index + 1).padStart(4, "0")}`;
-        try {
-          const pathName = new URL(attachment.url).pathname;
-          originalName = decodeURIComponent(pathName.split("/").pop() || originalName);
-        } catch {
-          // Keep the generated fallback filename.
-        }
-
-        originalName = originalName
-          .replace(/[^0-9a-zA-Z가-힣._-]+/g, "_")
-          .replace(/^\.+/, "")
-          .slice(0, 150) || `attachment-${String(index + 1).padStart(4, "0")}`;
-
-        let fileName = originalName;
-        let duplicateIndex = 2;
-        while (usedNames.has(fileName.toLowerCase())) {
-          const dotIndex = originalName.lastIndexOf(".");
-          const base = dotIndex > 0 ? originalName.slice(0, dotIndex) : originalName;
-          const ext = dotIndex > 0 ? originalName.slice(dotIndex) : "";
-          fileName = `${base}-${duplicateIndex}${ext}`;
-          duplicateIndex += 1;
-        }
-        usedNames.add(fileName.toLowerCase());
-
-        try {
-          const response = await fetch(attachment.url);
+      const downloadResult = await downloadBackupAttachments({
+        attachments,
+        fetchPublicBlob: async (url) => {
+          const response = await fetch(url);
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const blob = await response.blob();
-          await writeHandle(attachmentDirectory, fileName, blob);
-          manifest.push({
-            file_name: `attachments/${fileName}`,
-            original_url: attachment.url,
-            references: attachment.references,
-            size_bytes: blob.size,
-            status: "saved",
-          });
-        } catch (error: any) {
-          manifest.push({
-            file_name: `attachments/${fileName}`,
-            original_url: attachment.url,
-            references: attachment.references,
-            size_bytes: 0,
-            status: "failed",
-            error: error?.message || "다운로드 실패",
-          });
-        }
-      }
+          return response.blob();
+        },
+        downloadPrivateBlob: async (bucket, path) => {
+          const { data, error } = await supabase.storage.from(bucket).download(path);
+          if (error || !data) throw new Error(error?.message || "비공개 스토리지 다운로드 실패");
+          return data;
+        },
+        writeFile: (fileName, blob) => writeHandle(attachmentDirectory, fileName, blob),
+        onProgress: (current, total) => setAttachmentBackupProgress(`첨부파일 저장 ${current}/${total}`),
+      });
 
-      const savedCount = manifest.filter((item) => item.status === "saved").length;
-      const failedCount = manifest.length - savedCount;
-      const totalSize = manifest.reduce((sum, item) => sum + item.size_bytes, 0);
       const manifestPayload = {
-        exported_at: new Date().toISOString(),
-        attachment_count: manifest.length,
-        saved_count: savedCount,
-        failed_count: failedCount,
-        total_size_bytes: totalSize,
-        files: manifest,
+        exported_at: snapshot.exported_at,
+        backup_version: snapshot.backup_version,
+        record_counts: snapshot.record_counts,
+        excluded_tables: snapshot.excluded_tables,
+        attachment_count: downloadResult.manifest.length,
+        saved_count: downloadResult.savedCount,
+        failed_count: downloadResult.failedCount,
+        total_size_bytes: downloadResult.totalSizeBytes,
+        failed_files: downloadResult.failedFiles.map((entry) => ({
+          file_name: entry.file_name,
+          bucket: entry.bucket,
+          storage_path: entry.storage_path,
+          original_url: entry.original_url,
+          error: entry.error || "다운로드 실패",
+        })),
+        files: downloadResult.manifest,
       };
 
       await writeHandle(
@@ -8721,10 +8869,15 @@ function BackupPermissionPage({
         new Blob([JSON.stringify(manifestPayload, null, 2)], { type: "application/json;charset=utf-8" })
       );
 
-      if (failedCount) {
-        alert(`첨부 포함 백업이 완료됐지만 ${failedCount}개 파일은 저장하지 못했습니다. 백업 폴더의 첨부파일_목록.json을 확인하세요.`);
+      if (downloadResult.failedCount) {
+        const failureLines = downloadResult.failedFiles
+          .slice(0, 8)
+          .map((item) => `- ${item.file_name} (${item.bucket || "url"}): ${item.error || "실패"}`)
+          .join("\n");
+        const moreText = downloadResult.failedCount > 8 ? `\n...외 ${downloadResult.failedCount - 8}건` : "";
+        alert(`첨부 포함 백업 완료(성공 ${downloadResult.savedCount}개 · 실패 ${downloadResult.failedCount}개).\n실패 내역은 첨부파일_목록.json에도 기록되었습니다.\n\n${failureLines}${moreText}`);
       } else {
-        showToast(`첨부파일 ${savedCount}개를 포함해 백업했습니다.`);
+        showToast(`DB 최신 전체자료와 첨부파일 ${downloadResult.savedCount}개를 포함해 백업했습니다.`);
       }
     } catch (error: any) {
       alert(error?.message || "첨부 포함 백업 중 오류가 발생했습니다.");
@@ -8741,16 +8894,10 @@ function BackupPermissionPage({
     setStorageCleanupSummary(null);
 
     try {
-      const referencedKeys = new Set(
-        Array.from(collectAttachmentReferences().values())
-          .map((item) => getStorageObjectKey(item.url))
-          .filter(Boolean)
-      );
+      // 메모리 상태 대신 최신 전체 DB(활성 + 과거 + 휴지통 + 유류)를 직접 조회하여 참조 누락을 방지한다.
+      const freshSnapshot = await fetchFullBackupSnapshot(supabase, "");
       const buckets = ["receipts", "purchase-photos", "maintenance-photos"];
-      const cutoffTime = Date.now() - 7 * 24 * 60 * 60 * 1000;
-      const candidates: Array<{ bucket: string; path: string; size: number; createdAt: string }> = [];
-      let scanned = 0;
-      let referenced = 0;
+      const storageObjects: Array<{ bucket: string; path: string; size: number; createdAt: string }> = [];
 
       for (const bucket of buckets) {
         let offset = 0;
@@ -8763,25 +8910,12 @@ function BackupPermissionPage({
           if (error) throw new Error(`${bucket} 저장소 검사 실패: ${error.message}`);
 
           const objects = (data || []).filter((item: any) => item?.name && item.name !== ".emptyFolderPlaceholder");
-          scanned += objects.length;
-
           objects.forEach((item: any) => {
-            const path = String(item.name || "");
-            const objectKey = `${bucket}/${path}`;
-            if (referencedKeys.has(objectKey)) {
-              referenced += 1;
-              return;
-            }
-
-            const createdAt = String(item.created_at || item.updated_at || "");
-            const createdTime = createdAt ? new Date(createdAt).getTime() : Number.NaN;
-            if (!Number.isFinite(createdTime) || createdTime > cutoffTime) return;
-
-            candidates.push({
+            storageObjects.push({
               bucket,
-              path,
+              path: String(item.name || ""),
               size: Number(item.metadata?.size || 0),
-              createdAt,
+              createdAt: String(item.created_at || item.updated_at || ""),
             });
           });
 
@@ -8790,16 +8924,22 @@ function BackupPermissionPage({
         }
       }
 
-      const candidateBytes = candidates.reduce((sum, item) => sum + item.size, 0);
-      setStorageCleanupCandidates(candidates);
+      const cleanupResult = computeSafeCleanupCandidates({
+        storageObjects,
+        snapshotData: freshSnapshot.data,
+        snapshotComplete: true,
+        activeDraftUrls: getActiveDraftAttachmentUrls(),
+      });
+
+      setStorageCleanupCandidates(cleanupResult.candidates);
       setStorageCleanupSummary({
-        scanned,
-        referenced,
-        candidateBytes,
+        scanned: cleanupResult.scanned,
+        referenced: cleanupResult.referenced,
+        candidateBytes: cleanupResult.candidateBytes,
         checkedAt: new Date().toISOString(),
       });
 
-      if (!candidates.length) showToast("정리할 미사용 첨부파일이 없습니다.");
+      if (!cleanupResult.candidates.length) showToast("정리할 미사용 첨부파일이 없습니다.");
     } catch (error: any) {
       alert(error?.message || "미사용 첨부파일 검사 중 오류가 발생했습니다.");
     } finally {
@@ -8807,27 +8947,40 @@ function BackupPermissionPage({
     }
   };
 
+  const getActiveDraftAttachmentUrls = () => [
+    ...(Array.isArray(purchaseDraft?.image_urls) ? purchaseDraft.image_urls : []),
+    ...(purchaseDraft?.image_url ? [purchaseDraft.image_url] : []),
+    ...(Array.isArray(maintenanceDraft?.image_urls) ? maintenanceDraft.image_urls : []),
+    ...(maintenanceDraft?.image_url ? [maintenanceDraft.image_url] : []),
+    ...(Array.isArray(cardDraft?.image_urls) ? cardDraft.image_urls : []),
+    ...(cardDraft?.image_url ? [cardDraft.image_url] : []),
+  ].filter((url): url is string => typeof url === "string" && url.trim().length > 0);
+
   const deleteUnusedAttachments = async () => {
     if (storageCleanupBusy || !storageCleanupCandidates.length) return;
 
-    const referencedKeys = new Set(
-      Array.from(collectAttachmentReferences().values())
-        .map((item) => getStorageObjectKey(item.url))
-        .filter(Boolean)
-    );
-    const safeCandidates = storageCleanupCandidates.filter((item) => !referencedKeys.has(`${item.bucket}/${item.path}`));
-    const totalBytes = safeCandidates.reduce((sum, item) => sum + item.size, 0);
-
-    if (!safeCandidates.length) {
-      setStorageCleanupCandidates([]);
-      showToast("현재 자료에서 다시 사용 중인 파일은 삭제하지 않았습니다.");
-      return;
-    }
-
-    if (!confirm(`7일 이상 사용되지 않은 첨부파일 ${safeCandidates.length}개(${formatStorageSize(totalBytes)})를 완전히 삭제할까요? 이 작업은 되돌릴 수 없습니다.`)) return;
-
     setStorageCleanupBusy(true);
     try {
+      // 삭제 직전에도 DB 전체 스냅샷(건수 검증 포함) + 작성 중 초안을 재조회해 참조 중인 파일을 보호한다.
+      const freshSnapshot = await fetchFullBackupSnapshot(supabase, "");
+      const rechecked = computeSafeCleanupCandidates({
+        storageObjects: storageCleanupCandidates,
+        snapshotData: freshSnapshot.data,
+        snapshotComplete: true,
+        activeDraftUrls: getActiveDraftAttachmentUrls(),
+      });
+      const safeCandidates = rechecked.candidates;
+
+      if (!safeCandidates.length) {
+        setStorageCleanupCandidates([]);
+        showToast("현재 자료·초안·휴지통에서 참조 중인 파일은 보호되어 삭제하지 않았습니다.");
+        return;
+      }
+
+      if (!confirm(formatCleanupConfirmation(safeCandidates, formatStorageSize))) {
+        return;
+      }
+
       const failed: typeof safeCandidates = [];
       let deletedCount = 0;
       const buckets = Array.from(new Set(safeCandidates.map((item) => item.bucket)));
@@ -8862,70 +9015,94 @@ function BackupPermissionPage({
   };
 
   const restoreJsonBackup = async () => {
+    if (!isAdmin) return alert("백업 복구는 관리자만 실행할 수 있습니다.");
     if (!restoreFile) return alert("복구할 JSON 백업 파일을 선택하세요.");
-    if (!confirm("선택한 백업 파일로 복구합니다. 같은 id 데이터는 덮어씁니다. 진행할까요?")) return;
+    if (restoreBusy) return;
 
     setRestoreBusy(true);
 
     try {
       const raw = await restoreFile.text();
-      const parsed = JSON.parse(raw);
-      const data = parsed.data || parsed;
+      const parsed = parseBackupJson(raw);
+      if (!parsed.ok) {
+        alert(parsed.error);
+        return;
+      }
 
-      const restoreMap: Array<[string, any[] | undefined]> = [
-        ["vendors", data.vendors],
-        ["warehouse_groups", data.warehouse_groups || data.groups],
-        ["warehouses", data.warehouses],
-        ["items", data.items],
-        ["maintenance_equipment_items", data.maintenance_equipment_items],
-        ["maintenance_equipment_history", data.maintenance_equipment_history],
-        ["maintenance_equipment_settings", data.maintenance_equipment_settings],
-        ["purchases", data.purchases],
-        ["maints", data.maints],
-        ["maintenance_purchase_links", data.maintenance_purchase_links || data.maintenancePurchaseLinks],
-        ["card_uses", data.card_uses || data.cardUses],
-        ["permit_renewals", data.permits],
-        ["vendor_accounts", data.vendor_accounts || data.vendorAccounts],
-        ["receipt_photos", data.receipt_photos || data.receiptPhotos],
-        ["maintenance_photos", data.maintenance_photos || data.maintenancePhotos],
-        ["maintenance_schedules", data.maintenance_schedules || data.maintenanceSchedules],
-        ["update_notices", data.update_notices || data.updateNotices],
-        ["site_notices", data.site_notices || data.siteNotices],
-        ["user_permissions", data.user_permissions || data.userPermissions],
-        ["activity_logs", data.activity_logs || data.activityLogs],
-        ["deleted_records", data.deleted_records || data.deletedRecords],
-      ];
+      // 복구 전 현재 DB 최신 전체 상태를 조회하여 기존 DB 포함 연결 수량·고유키 충돌·예상 변경 건수를 사전 검증한다.
+      const currentSnapshot = await fetchFullBackupSnapshot(supabase, "");
+      const existingRowsByTable: Record<string, Record<string, unknown>[]> = {};
+      for (const spec of BACKUP_TABLE_SPECS) {
+        const rows = (currentSnapshot.data[spec.table] || currentSnapshot.data[spec.exportKey] || []) as Record<string, unknown>[];
+        existingRowsByTable[spec.table] = rows;
+      }
 
-      for (const [table, rows] of restoreMap) {
-        if (!Array.isArray(rows) || !rows.length) continue;
-        const normalizedRows = table === "purchases"
-          ? rows.map((row) => fromPurchase(toPurchase(row)))
-          : table === "maintenance_purchase_links"
-            ? rows.map((row) => ({
-              id: row.id,
-              maintenance_id: row.maintenance_id,
-              maintenance_row_id: row.maintenance_row_id,
-              purchase_id: row.purchase_id,
-              purchase_row_id: row.purchase_row_id,
-              item_name: row.item_name,
-              spec: row.spec,
-              used_qty: row.used_qty,
-              unit_price_snapshot: row.unit_price_snapshot,
-              purchase_date_snapshot: row.purchase_date_snapshot,
-              vendor_snapshot: row.vendor_snapshot,
-              maintenance_date_snapshot: row.maintenance_date_snapshot,
-              maintenance_equipment_snapshot: row.maintenance_equipment_snapshot,
-              maintenance_title_snapshot: row.maintenance_title_snapshot,
-              created_by: row.created_by,
-              created_at: row.created_at,
-            }))
-          : rows;
-        const error = await upsertInChunks(table, normalizedRows, 500);
-        if (error) throw new Error(`${table} 복구 실패: ${error.message}`);
+      const plan = validateAndPlanRestore({
+        parsedTables: parsed.tables,
+        existingRowsByTable,
+      });
+
+      if (!plan.valid) {
+        const errorLines = plan.errors
+          .slice(0, 10)
+          .map((issue) => `- [${issue.table}] ${issue.message}${issue.resolution ? ` (해결: ${issue.resolution})` : ""}`)
+          .join("\n");
+        const more = plan.errors.length > 10 ? `\n...외 ${plan.errors.length - 10}건` : "";
+        alert(`백업 파일 사전 검증에 실패하여 복구를 중단했습니다(DB 변경 없음).\n\n${errorLines}${more}`);
+        return;
+      }
+
+      if (!isAtomicErpEnabled()) {
+        alert(
+          "원자적 백업 복구 기능(VITE_ENABLE_ATOMIC_ERP)이 비활성화되어 있어 전체 백업 복구를 차단했습니다(DB 변경 없음).\n"
+          + "운영 DB에 3차 복구 RPC(restore_erp_backup_atomic)를 적용하고 기능 플래그를 활성화한 뒤 다시 실행하세요.\n"
+          + "(안전상 비원자적 순차 복구 방식으로 자동 전환하지 않습니다.)",
+        );
+        return;
+      }
+
+      const summary = formatRestorePlanSummary(plan);
+      if (!confirm(`사전 검증을 통과했습니다. 아래 내용으로 원자적 복구(restore_erp_backup_atomic)를 실행할까요?\n\n${summary}`)) {
+        return;
+      }
+
+      const hasUserPermissionsRestore = plan.tablePlans.some((entry) => entry.spec.table === "user_permissions" && entry.totalRows > 0);
+      if (
+        hasUserPermissionsRestore
+        && !confirm("백업에 사용자 권한(user_permissions) 데이터가 포함되어 있습니다. 관리자 계정이 유지되는지 확인했으며 권한 데이터까지 함께 복구할까요?")
+      ) {
+        return;
+      }
+
+      const execution = await executeRestorePlan({
+        plan,
+        callerIsAdmin: Boolean(isAdmin),
+        rpcRestoreAtomic: isAtomicErpEnabled()
+          ? (payloadByTable) =>
+            supabase.rpc("restore_erp_backup_atomic", {
+              p_payload: payloadByTable,
+              p_options: {
+                allow_user_permissions_restore: hasUserPermissionsRestore,
+              },
+            })
+          : undefined,
+        allowNonAtomicFallback: false,
+      });
+
+      if (!execution.ok) {
+        const appliedSummary = execution.outcomeUnknown
+          ? "\n\n※ 네트워크 또는 응답 검증 오류로 서버 실제 반영 여부를 확인할 수 없습니다. 전체 롤백됐다고 단정하지 말고 실제 DB 데이터를 먼저 확인하세요."
+          : execution.appliedTables.length
+            ? `\n\n이미 반영된 테이블(${execution.appliedTables.length}개): ${execution.appliedTables.map((t) => `${t.label}(${t.count}건)`).join(", ")}`
+            : "\n\nDB에 반영된 변경사항은 없습니다.";
+        throw new Error(
+          `${execution.failedTable?.label || execution.failedTable?.table} 복구 중단: ${execution.failedTable?.error}${appliedSummary}`,
+        );
       }
 
       await Promise.all([
         loadAll(),
+        reloadEquipmentBackup(),
         loadPermits(),
         loadVendorAccounts(),
         loadReceiptPhotos(),
@@ -8938,12 +9115,166 @@ function BackupPermissionPage({
         loadDeletedRecords(),
       ]);
 
-      showToast("백업 복구가 완료되었습니다.");
+      showToast(`백업 복구가 완료되었습니다(${plan.tablePlans.length}개 테이블 · 총 ${plan.totalRows}건).`);
       setRestoreFile(null);
     } catch (error: any) {
       alert(error?.message || "백업 복구 중 오류가 발생했습니다.");
     } finally {
       setRestoreBusy(false);
+    }
+  };
+
+  const readBackupAttachmentBlob = async (rootDirHandle: BackupDirHandle, manifestFileName: string): Promise<Blob | null> => {
+    const normalized = String(manifestFileName || "").trim().replace(/^\/+/, "");
+    if (!normalized || normalized.includes("..")) return null;
+    const segments = normalized.split("/").filter(Boolean);
+    if (!segments.length) return null;
+
+    try {
+      let dir = rootDirHandle;
+      for (let i = 0; i < segments.length - 1; i += 1) {
+        dir = await dir.getDirectoryHandle(segments[i]);
+      }
+      const fileHandle = await dir.getFileHandle(segments[segments.length - 1]);
+      return await fileHandle.getFile();
+    } catch {
+      return null;
+    }
+  };
+
+  const selectAttachmentRestoreFolder = async () => {
+    if (!isAdmin) return alert("첨부파일 복구는 관리자만 실행할 수 있습니다.");
+    if (attachmentRestoreBusy || restoreBusy) return;
+
+    const picker = (window as Window & {
+      showDirectoryPicker?: (opts?: { mode?: string; startIn?: string }) => Promise<BackupDirHandle>;
+    }).showDirectoryPicker;
+    if (typeof picker !== "function") {
+      alert("첨부파일 폴더 복구는 PC용 Edge 또는 Chrome에서 사용할 수 있습니다.");
+      return;
+    }
+
+    let selectedDir: BackupDirHandle;
+    try {
+      selectedDir = await picker.call(window, { mode: "read", startIn: "downloads" });
+    } catch (error: unknown) {
+      const err = error as { name?: string; message?: string } | null;
+      if (err?.name !== "AbortError") alert(err?.message || "백업 폴더를 열 수 없습니다.");
+      return;
+    }
+
+    setAttachmentRestoreBusy(true);
+    setAttachmentRestoreProgress({ current: 0, total: 1, label: "첨부파일 목록 검사 중" });
+    setAttachmentRestoreResult(null);
+
+    try {
+      let manifestText = "";
+      try {
+        const manifestHandle = await selectedDir.getFileHandle("첨부파일_목록.json");
+        const manifestFile = await manifestHandle.getFile();
+        manifestText = await manifestFile.text();
+      } catch {
+        throw new Error("선택한 폴더에서 '첨부파일_목록.json' 파일을 찾을 수 없습니다. 첨부 포함 백업 폴더를 선택하세요.");
+      }
+
+      const parsedManifest = parseAttachmentManifestJson(manifestText);
+      if (!parsedManifest.ok) {
+        throw new Error(parsedManifest.error);
+      }
+
+      const preview = await prepareAttachmentRestorePreview({
+        folderName: selectedDir.name || "선택한 백업 폴더",
+        exportedAt: parsedManifest.exportedAt,
+        manifestFiles: parsedManifest.files,
+        readLocalBlob: (manifestFileName) => readBackupAttachmentBlob(selectedDir, manifestFileName),
+        onProgress: (current, total) => setAttachmentRestoreProgress({ current, total, label: "첨부 무결성 미리보기 검사" }),
+      });
+
+      setAttachmentRestoreDirHandle(selectedDir);
+      setAttachmentRestorePreview(preview);
+      showToast(`첨부 백업 미리보기 완료: 복구 가능 ${preview.readyCount}개${preview.issueCount ? ` · 누락/손상 ${preview.issueCount}개` : ""}`);
+    } catch (error: unknown) {
+      setAttachmentRestoreDirHandle(null);
+      setAttachmentRestorePreview(null);
+      alert(error instanceof Error ? error.message : "첨부 백업 폴더 미리보기 중 오류가 발생했습니다.");
+    } finally {
+      setAttachmentRestoreBusy(false);
+      setAttachmentRestoreProgress(null);
+    }
+  };
+
+  const runAttachmentRestore = async (retryOnly = false) => {
+    if (!isAdmin) return alert("첨부파일 복구는 관리자만 실행할 수 있습니다.");
+    if (attachmentRestoreBusy || restoreBusy) return;
+    if (!attachmentRestoreDirHandle || !attachmentRestorePreview) {
+      return alert("먼저 첨부 백업 폴더를 선택해 미리보기를 확인하세요.");
+    }
+
+    const retryKeys = retryOnly
+      ? new Set<string>(attachmentRestoreResult?.retryableKeys || [])
+      : undefined;
+
+    if (retryOnly && (!retryKeys || retryKeys.size === 0)) {
+      return alert("재시도할 실패 첨부파일이 없습니다.");
+    }
+    if (!retryOnly && attachmentRestorePreview.readyCount === 0) {
+      return alert("복구 가능한 정상 첨부파일이 없습니다.");
+    }
+
+    const confirmMessage = formatAttachmentRestoreConfirmation(
+      attachmentRestorePreview,
+      formatStorageSize,
+      retryOnly ? retryKeys?.size : undefined,
+    );
+    if (!confirm(confirmMessage)) return;
+
+    setAttachmentRestoreBusy(true);
+    setAttachmentRestoreProgress({
+      current: 0,
+      total: retryOnly ? (retryKeys?.size || 1) : attachmentRestorePreview.readyCount,
+      label: retryOnly ? "실패 첨부 재시도 중" : "첨부파일 복구 중",
+    });
+
+    try {
+      const summary = await restoreBackupAttachments({
+        manifestFiles: attachmentRestorePreview.readyEntries,
+        readLocalBlob: (manifestFileName) => readBackupAttachmentBlob(attachmentRestoreDirHandle, manifestFileName),
+        checkRemoteExists: (bucket, storagePath) =>
+          checkStorageObjectExists({
+            listFolder: (dirPath, options) => supabase.storage.from(bucket).list(dirPath, options),
+            storagePath,
+          }),
+        uploadToStorage: (bucket, storagePath, blob, options) =>
+          supabase.storage.from(bucket).upload(storagePath, blob, options),
+        retryOnlyKeys: retryKeys,
+        onProgress: (current, total) => setAttachmentRestoreProgress({
+          current,
+          total,
+          label: retryOnly ? "실패 첨부 재시도" : "첨부파일 복구",
+        }),
+      });
+
+      setAttachmentRestoreResult(summary);
+
+      if (summary.failedCount > 0) {
+        const failLines = summary.failedFiles
+          .slice(0, 8)
+          .map((item) => `- [${item.bucket || "경로오류"}] ${item.storage_path || item.file_name}: ${item.error || "복구 실패"}`)
+          .join("\n");
+        const more = summary.failedFiles.length > 8 ? `\n...외 ${summary.failedFiles.length - 8}건` : "";
+        alert(
+          `첨부파일 복구 결과: 복구 완료 ${summary.restoredCount}건 · 기존 파일 유지(건너뜀) ${summary.skippedExistingCount}건 · 실패 ${summary.failedCount}건\n\n실패 목록:\n${failLines}${more}\n\n아래 '실패 건만 재시도' 버튼으로 실패한 파일만 다시 복구할 수 있습니다.`,
+        );
+      } else {
+        showToast(
+          `첨부파일 복구 완료: 신규 복구 ${summary.restoredCount}건 · 기존 파일 유지 ${summary.skippedExistingCount}건`,
+        );
+      }
+    } catch (error: unknown) {
+      alert(error instanceof Error ? error.message : "첨부파일 복구 중 오류가 발생했습니다.");
+    } finally {
+      setAttachmentRestoreBusy(false);
+      setAttachmentRestoreProgress(null);
     }
   };
 
@@ -9046,9 +9377,105 @@ function BackupPermissionPage({
               <span>{restoreFile?.name || "복구할 JSON 파일 선택"}</span>
               <b>찾아보기</b>
             </label>
-            <button className="danger restore-submit" disabled={restoreBusy || !restoreFile} onClick={restoreJsonBackup}>
+            <button className="danger restore-submit" disabled={restoreBusy || attachmentRestoreBusy || !restoreFile} onClick={restoreJsonBackup}>
               {restoreBusy ? "복구 중..." : "선택한 백업 복구"}
             </button>
+
+            <div className="backup-recommended-box" style={{ marginTop: 14 }}>
+              <strong>첨부파일 원본 복구</strong>
+              <span>백업 폴더의 첨부 원본을 스토리지로 복구합니다. 기존 파일은 덮어쓰지 않으며 유류 영수증 비공개 권한을 유지합니다.</span>
+
+              {attachmentRestoreProgress && (
+                <div role="status" style={{ display: "grid", gap: 4, width: "100%" }}>
+                  <span>
+                    {attachmentRestoreProgress.label}: {attachmentRestoreProgress.current}/{attachmentRestoreProgress.total} (
+                    {attachmentRestoreProgress.total > 0
+                      ? Math.round((attachmentRestoreProgress.current / attachmentRestoreProgress.total) * 100)
+                      : 0}
+                    %)
+                  </span>
+                  <progress
+                    max={Math.max(attachmentRestoreProgress.total, 1)}
+                    value={attachmentRestoreProgress.current}
+                    style={{ width: "100%" }}
+                  />
+                </div>
+              )}
+
+              {attachmentRestorePreview && (
+                <div className="backup-stat-grid" style={{ width: "100%" }}>
+                  <div><b>{attachmentRestorePreview.readyCount}</b><span>복구 가능</span></div>
+                  <div><b>{attachmentRestorePreview.issueCount}</b><span>누락·손상</span></div>
+                  <div><b>{formatStorageSize(attachmentRestorePreview.totalSizeBytes)}</b><span>복구 용량</span></div>
+                </div>
+              )}
+
+              {attachmentRestorePreview && (
+                <span>
+                  폴더: {attachmentRestorePreview.folderName}
+                  {attachmentRestorePreview.privateFuelCount > 0 ? ` · 유류 비공개 영수증 ${attachmentRestorePreview.privateFuelCount}개 포함` : ""}
+                </span>
+              )}
+
+              {!!attachmentRestorePreview?.issues.length && (
+                <div className="storage-cleanup-list" style={{ width: "100%" }}>
+                  {attachmentRestorePreview.issues.slice(0, 5).map((issue) => (
+                    <div key={`${issue.file_name}-${issue.storage_path}`}>
+                      <span>{issue.bucket || "오류"}</span>
+                      <b title={issue.file_name}>{issue.file_name}</b>
+                      <em>{issue.reason}</em>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {attachmentRestoreResult && (
+                <div role="status" style={{ width: "100%" }}>
+                  <span>
+                    최근 복구 결과: 복구 {attachmentRestoreResult.restoredCount}건 · 기존 유지 {attachmentRestoreResult.skippedExistingCount}건 · 실패 {attachmentRestoreResult.failedCount}건
+                  </span>
+                </div>
+              )}
+
+              {!!attachmentRestoreResult?.failedFiles.length && (
+                <div className="storage-cleanup-list" style={{ width: "100%" }}>
+                  {attachmentRestoreResult.failedFiles.slice(0, 5).map((item) => (
+                    <div key={`${item.bucket}/${item.storage_path || item.file_name}`}>
+                      <span>{item.bucket || "오류"}</span>
+                      <b title={item.storage_path || item.file_name}>{item.storage_path || item.file_name}</b>
+                      <em>{item.error || "복구 실패"}</em>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="backup-actions" style={{ width: "100%" }}>
+                <button
+                  type="button"
+                  disabled={attachmentRestoreBusy || restoreBusy || !isAdmin}
+                  onClick={selectAttachmentRestoreFolder}
+                >
+                  {attachmentRestoreBusy ? "처리 중..." : attachmentRestorePreview ? "백업 폴더 다시 선택" : "첨부 백업 폴더 선택"}
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={attachmentRestoreBusy || restoreBusy || !isAdmin || !attachmentRestorePreview || attachmentRestorePreview.readyCount === 0}
+                  onClick={() => void runAttachmentRestore(false)}
+                >
+                  첨부파일 복구 실행
+                </button>
+                {!!attachmentRestoreResult?.failedFiles.length && (
+                  <button
+                    type="button"
+                    disabled={attachmentRestoreBusy || restoreBusy || !isAdmin}
+                    onClick={() => void runAttachmentRestore(true)}
+                  >
+                    실패 건만 재시도 ({attachmentRestoreResult.failedFiles.length}건)
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
           <div className="backup-card storage-cleanup-card">
@@ -9208,6 +9635,10 @@ function HomeDashboard({
   currentRole?: UserRole;
   logout?: () => void;
 }) {
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState<{
+    dateKey: string;
+    schedules: MaintenanceSchedule[];
+  } | null>(null);
   const isHomeImageUrl = (url: string) => {
     const original = String(url || "");
     const target = original.toLowerCase().split("?")[0];
@@ -9466,11 +9897,6 @@ function HomeDashboard({
       tab: "maintenance_photos",
     },
   ];
-
-  const [selectedCalendarDate, setSelectedCalendarDate] = useState<{
-    dateKey: string;
-    schedules: MaintenanceSchedule[];
-  } | null>(null);
 
   return (
     <section className="modern-home-shell modern-home-shell-pro">

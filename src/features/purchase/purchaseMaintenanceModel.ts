@@ -69,11 +69,15 @@ export const buildPurchaseMaintenanceLinkCandidates = ({
     !base.editingMaintenanceId || link.maintenance_id !== base.editingMaintenanceId
   );
   const draftLinks = base.draftLinks.filter((link) => !isEditingLink(link));
-  const consumed = new Map<string, number>();
+  const toQtyMilli = (value: unknown) => {
+    const num = numericValue(value);
+    return Number.isFinite(num) ? Math.round(num * 1000) : 0;
+  };
+  const consumedMilli = new Map<string, number>();
 
   [...committedLinks, ...draftLinks].forEach((link) => {
     const key = `${link.purchase_id}\u001f${link.purchase_row_id}`;
-    consumed.set(key, (consumed.get(key) || 0) + numericValue(link.used_qty));
+    consumedMilli.set(key, (consumedMilli.get(key) || 0) + toQtyMilli(link.used_qty));
   });
 
   const allCandidates = base.purchases.flatMap((purchase) =>
@@ -83,9 +87,10 @@ export const buildPurchaseMaintenanceLinkCandidates = ({
       if (!purchaseRowId || !purchaseItemName) return [];
 
       const rowKey = `${purchase.id}\u001f${purchaseRowId}`;
-      const purchaseQty = numericValue(row.qty);
-      const usedQty = consumed.get(rowKey) || 0;
-      const remainingQty = purchaseQty - usedQty;
+      const purchaseQtyMilli = toQtyMilli(row.qty);
+      const usedMilli = consumedMilli.get(rowKey) || 0;
+      const remainingMilli = purchaseQtyMilli - usedMilli;
+      const usedQty = usedMilli / 1000;
       const sameItem = hasTargetItem && normalizePurchasePriceText(row.item) === targetItemKey;
       const sameSpec = hasTargetSpec && normalizePurchasePriceText(row.spec) === targetSpecKey;
       const searchable = [purchase.date, purchase.vendor, purchase.warehouse, row.item, row.spec]
@@ -93,7 +98,7 @@ export const buildPurchaseMaintenanceLinkCandidates = ({
         .toLocaleLowerCase("ko-KR");
 
       if (search ? !searchable.includes(search) : (hasTargetItem && !sameItem)) return [];
-      if (remainingQty <= 0 && !editingLinkId) return [];
+      if (remainingMilli <= 0 && !editingLinkId) return [];
 
       return [{
         purchase,
@@ -102,7 +107,7 @@ export const buildPurchaseMaintenanceLinkCandidates = ({
         sameItem,
         sameSpec,
         usedQty,
-        remainingQty: Math.max(0, remainingQty),
+        remainingQty: Math.max(0, remainingMilli) / 1000,
       }];
     })
   );
@@ -138,10 +143,14 @@ export const buildPurchaseMaintenanceCopyCandidates = ({
   const committedLinks = base.maintenancePurchaseLinks.filter((link) =>
     !base.editingMaintenanceId || link.maintenance_id !== base.editingMaintenanceId
   );
-  const consumed = new Map<string, number>();
+  const toQtyMilli = (value: unknown) => {
+    const num = numericValue(value);
+    return Number.isFinite(num) ? Math.round(num * 1000) : 0;
+  };
+  const consumedMilli = new Map<string, number>();
   [...committedLinks, ...base.draftLinks].forEach((link) => {
     const key = `${link.purchase_id}\u001f${link.purchase_row_id}`;
-    consumed.set(key, (consumed.get(key) || 0) + numericValue(link.used_qty));
+    consumedMilli.set(key, (consumedMilli.get(key) || 0) + toQtyMilli(link.used_qty));
   });
   const currentDraftPurchaseKeys = new Set(
     base.draftLinks.map((link) => `${link.purchase_id}\u001f${link.purchase_row_id}`)
@@ -156,17 +165,23 @@ export const buildPurchaseMaintenanceCopyCandidates = ({
       const rowKey = `${purchase.id}\u001f${purchaseRowId}`;
       if (!purchaseRowId || !itemName || currentDraftPurchaseKeys.has(rowKey)) return [];
 
-      const purchaseQty = numericValue(row.qty);
-      const usedQty = consumed.get(rowKey) || 0;
-      const remainingQty = purchaseQty - usedQty;
-      if (remainingQty <= 0) return [];
+      const purchaseQtyMilli = toQtyMilli(row.qty);
+      const usedMilli = consumedMilli.get(rowKey) || 0;
+      const remainingMilli = purchaseQtyMilli - usedMilli;
+      if (remainingMilli <= 0) return [];
 
       const searchable = [purchase.date, purchase.vendor, purchase.warehouse, row.item, row.spec]
         .join(" ")
         .toLocaleLowerCase("ko-KR");
       if (search && !searchable.includes(search)) return [];
 
-      return [{ purchase, row, rowKey, usedQty, remainingQty }];
+      return [{
+        purchase,
+        row,
+        rowKey,
+        usedQty: usedMilli / 1000,
+        remainingQty: remainingMilli / 1000,
+      }];
     });
   })
     .sort((a, b) => {

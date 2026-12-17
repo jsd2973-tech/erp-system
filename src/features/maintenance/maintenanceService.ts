@@ -34,6 +34,12 @@ export const createMaintenanceService = (supabase: MaintenanceSupabaseClient) =>
   saveMaintenance: (maintenance: Record<string, unknown>) =>
     supabase.from("maints").upsert(maintenance),
 
+  fetchMaintenanceById: (maintenanceId: string) =>
+    supabase.from("maints").select("*").eq("id", maintenanceId).maybeSingle(),
+
+  insertMaintenanceIfAbsent: (maintenance: Record<string, unknown>) =>
+    supabase.from("maints").upsert(maintenance, { onConflict: "id", ignoreDuplicates: true }).select("*"),
+
   restoreMaintenance: (maintenance: Record<string, unknown>) =>
     supabase.from("maints").upsert(maintenance),
 

@@ -133,13 +133,39 @@ test("@regression 설비 등록·정비 연결·수정·전체 이력·엑셀·�
   if (changed.error) throw changed.error;
   // Restore only this test's IDs; never overwrite another fixture or singleton.
   await page.locator('.restore-file-picker input[type="file"]').setInputFiles({ name: "equipment-fixture-restore.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ data: { maintenance_equipment_items: ownItems, maintenance_equipment_history: ownHistory, maints: ownMaints } })) });
-  const restoreDialogPromise = page.waitForEvent("dialog");
-  const restoreClick = page.getByRole("button", { name: "선택한 백업 복구", exact: true }).click();
-  const restoreDialog = await restoreDialogPromise;
-  await restoreDialog.accept();
-  await restoreClick;
-  await expect(page.getByText("백업 복구가 완료되었습니다.", { exact: true })).toBeVisible();
-  await expect.poll(async () => (await e2e.db.from("maintenance_equipment_items").select("spec").eq("id", equipmentId).single()).data?.spec).toBe("E2E 30kW");
+  const atomic = process.env.VITE_ENABLE_ATOMIC_ERP === "true";
+  const restoreRequests: string[] = [];
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().includes("/rpc/restore_erp_backup_atomic")) {
+      restoreRequests.push(request.url());
+    }
+  });
+  const dialogPromise = page.waitForEvent("dialog");
+  const click = page.getByRole("button", { name: "선택한 백업 복구", exact: true }).click();
+  const dialog = await dialogPromise;
+  const message = dialog.message();
+  const type = dialog.type();
+  if (atomic && type === "confirm" && message.includes("restore_erp_backup_atomic")) await dialog.accept();
+  else await dialog.dismiss();
+  await click;
+  const readSpec = async () => {
+    const { data, error } = await e2e.db.from("maintenance_equipment_items").select("spec").eq("id", equipmentId).single();
+    if (error) throw error;
+    return data.spec;
+  };
+  if (atomic) {
+    expect(message).toContain("restore_erp_backup_atomic");
+    expect(type).toBe("confirm");
+    await expect(page.getByText(/^백업 복구가 완료되었습니다\(\d+개 테이블 · 총 [\d,]+건\)\.$/)).toBeVisible();
+    expect(restoreRequests).toHaveLength(1);
+    await expect.poll(readSpec).toBe("E2E 30kW");
+  } else {
+    expect(message).toContain("VITE_ENABLE_ATOMIC_ERP");
+    expect(message).toContain("비활성화");
+    expect(type).toBe("alert");
+    expect(restoreRequests).toHaveLength(0);
+    expect(await readSpec()).toBe("복구 검증용 임시값");
+  }
   const maintenance = new MaintenancePage(page);
   await maintenance.openList();
   await maintenance.deleteFromList(title);

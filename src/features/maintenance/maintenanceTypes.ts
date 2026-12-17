@@ -30,6 +30,7 @@ export type Maint = {
   equipment_work_type?: EquipmentWorkType | null;
   equipment_vendor?: string;
   equipment_cycle_included?: boolean;
+  row_version?: number;
 };
 
 export type MaintenanceForm = {
