@@ -25,11 +25,32 @@ const LH_SEARCH_FIELDS = [
   { key: "zoneRstrct4", label: "region" },
 ] as const;
 
-const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+const LH_TIME_BUDGET_MS = 8500;
+const LH_RATE_LIMIT_PER_MIN = 30;
+const lhRateBuckets = new Map<string, number[]>();
+
+export const resetLhRateLimits = () => {
+  lhRateBuckets.clear();
+};
+
+export const checkLhRateLimit = (clientKey: string, now = Date.now()) => {
+  const key = clientKey || "anonymous";
+  const minuteAgo = now - 60_000;
+  const recent = (lhRateBuckets.get(key) || []).filter((ts) => ts > minuteAgo);
+  if (recent.length >= LH_RATE_LIMIT_PER_MIN) {
+    lhRateBuckets.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  lhRateBuckets.set(key, recent);
+  return true;
+};
+
+const json = (data: unknown, status = 200, cacheable = status === 200) => new Response(JSON.stringify(data), {
   status,
   headers: {
     "content-type": "application/json; charset=utf-8",
-    "cache-control": status === 200 ? "s-maxage=300, stale-while-revalidate=600" : "no-store",
+    "cache-control": status === 200 && cacheable ? "s-maxage=300, stale-while-revalidate=600" : "no-store",
   },
 });
 
@@ -149,10 +170,20 @@ const fetchPage = async (serviceKey: string, from: string, to: string, pageNo: n
   return { items, totalCount, rowsPerPage };
 };
 
-export const fetchRemainingPages = async (serviceKey: string, from: string, to: string, pageCount: number) => {
+export const fetchRemainingPages = async (
+  serviceKey: string,
+  from: string,
+  to: string,
+  pageCount: number,
+  deadlineMs = Date.now() + LH_TIME_BUDGET_MS,
+) => {
   const pages: Array<Awaited<ReturnType<typeof fetchPage>> & { pageNo: number }> = [];
   let failedPages = 0;
   for (let pageNo = 2; pageNo <= pageCount; pageNo += 5) {
+    if (Date.now() > deadlineMs) {
+      failedPages += pageCount - pageNo + 1;
+      break;
+    }
     const pageNumbers = Array.from(
       { length: Math.min(LH_PAGE_BATCH_SIZE, pageCount - pageNo + 1) },
       (_, index) => pageNo + index,
@@ -197,17 +228,21 @@ const searchFields = (item: LhRawItem) => LH_SEARCH_FIELDS
 
 export default {
   async fetch(request: Request) {
-    if (request.method !== "GET") return json({ error: "GET 요청만 허용됩니다." }, 405);
+    if (request.method !== "GET") return json({ error: "GET 요청만 허용됩니다." }, 405, false);
+    const clientIp = (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "anonymous";
+    if (!checkLhRateLimit(clientIp)) {
+      return json({ error: "LH 공고 조회 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요." }, 429, false);
+    }
 
     const serviceKey = process.env.LH_SERVICE_KEY;
-    if (!serviceKey) return json({ error: "Vercel에 LH_SERVICE_KEY가 설정되지 않았습니다." }, 503);
+    if (!serviceKey) return json({ error: "Vercel에 LH_SERVICE_KEY가 설정되지 않았습니다." }, 503, false);
 
     const requestUrl = new URL(request.url);
     const include = (requestUrl.searchParams.get("include") || "골재,잡석,쇄석,혼합골재")
       .split(",").map((item) => item.trim()).filter(Boolean).slice(0, 10);
     const exclude = (requestUrl.searchParams.get("exclude") || "순환골재")
       .split(",").map((item) => item.trim().toLowerCase()).filter(Boolean).slice(0, 10);
-    if (!include.length) return json({ error: "포함 키워드가 필요합니다." }, 400);
+    if (!include.length) return json({ error: "포함 키워드가 필요합니다." }, 400, false);
 
     const today = new Date();
     const defaultEndDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
@@ -216,11 +251,12 @@ export default {
     const beginDate = parseDateInput(requestUrl.searchParams.get("from"), defaultBeginDate);
     const endDate = parseDateInput(requestUrl.searchParams.get("to"), defaultEndDate);
     const rangeDays = Math.floor((endDate.getTime() - beginDate.getTime()) / 86400000) + 1;
-    if (rangeDays < 1) return json({ error: "시작일은 종료일보다 늦을 수 없습니다." }, 400);
-    if (rangeDays > 90) return json({ error: "조회기간은 최대 90일까지 선택할 수 있습니다." }, 400);
+    if (rangeDays < 1) return json({ error: "시작일은 종료일보다 늦을 수 없습니다." }, 400, false);
+    if (rangeDays > 90) return json({ error: "조회기간은 최대 90일까지 선택할 수 있습니다." }, 400, false);
 
     const from = requestUrl.searchParams.get("from") || beginDate.toISOString().slice(0, 10);
     const to = requestUrl.searchParams.get("to") || endDate.toISOString().slice(0, 10);
+    const deadlineMs = Date.now() + LH_TIME_BUDGET_MS;
 
     try {
       const normalizedKey = normalizeServiceKey(serviceKey);
@@ -228,7 +264,7 @@ export default {
       const fullPageCount = Math.max(1, Math.ceil(firstPage.totalCount / Math.max(1, firstPage.rowsPerPage)));
       const pageCount = Math.min(LH_MAX_PAGES, fullPageCount);
       const remaining = pageCount > 1
-        ? await fetchRemainingPages(normalizedKey, from, to, pageCount)
+        ? await fetchRemainingPages(normalizedKey, from, to, pageCount, deadlineMs)
         : { pages: [], failedPages: 0 };
       const fetchedItems = [firstPage, ...remaining.pages].flatMap((page) => page.items);
       const failedPages = remaining.failedPages;
@@ -305,10 +341,10 @@ export default {
             truncated,
           },
         },
-      });
+      }, 200, !partial);
     } catch (error) {
       const message = error instanceof Error ? error.message : "LH 공고를 불러오지 못했습니다.";
-      return json({ error: message }, 502);
+      return json({ error: message }, 502, false);
     }
   },
 };

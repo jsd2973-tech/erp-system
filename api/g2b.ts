@@ -133,6 +133,28 @@ const toPage = (payload: any): G2bPage => {
 
 const textValue = (value: unknown) => String(value ?? "").trim();
 
+const G2B_FETCH_TIMEOUT_MS = 7000;
+const G2B_TIME_BUDGET_MS = 8500;
+const G2B_RATE_LIMIT_PER_MIN = 30;
+const g2bRateBuckets = new Map<string, number[]>();
+
+export const resetG2bRateLimits = () => {
+  g2bRateBuckets.clear();
+};
+
+export const checkG2bRateLimit = (clientKey: string, now = Date.now()) => {
+  const key = clientKey || "anonymous";
+  const minuteAgo = now - 60_000;
+  const recent = (g2bRateBuckets.get(key) || []).filter((ts) => ts > minuteAgo);
+  if (recent.length >= G2B_RATE_LIMIT_PER_MIN) {
+    g2bRateBuckets.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  g2bRateBuckets.set(key, recent);
+  return true;
+};
+
 const fetchOperationPage = async (
   operation: (typeof G2B_OPERATIONS)[number],
   keyword: string,
@@ -151,7 +173,19 @@ const fetchOperationPage = async (
     pageNo: String(pageNo),
   });
   if (keyword) params.set("bidNtceNm", keyword);
-  const response = await fetch(`${G2B_BASE_URL}/${operation.path}?${params.toString()}`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), G2B_FETCH_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch(`${G2B_BASE_URL}/${operation.path}?${params.toString()}`, { signal: controller.signal });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new Error("나라장터 연결 시간이 초과되었습니다.", { cause: error });
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
   const body = await response.text();
   if (!response.ok) throw new Error(`나라장터 연결 실패 (${response.status})`);
   try {
@@ -173,7 +207,11 @@ export const fetchOperation = async (
   serviceKey: string,
   begin: string,
   end: string,
+  deadlineMs = Date.now() + G2B_TIME_BUDGET_MS,
 ): Promise<G2bFetchResult> => {
+  if (Date.now() > deadlineMs) {
+    throw new Error("나라장터 조회 시간 예산을 초과했습니다.");
+  }
   const firstPage = await fetchOperationPage(operation, keyword, serviceKey, begin, end, 1);
   const rowsPerPage = Math.max(1, firstPage.rowsPerPage || 100);
   const pageCount = Math.max(1, Math.ceil(firstPage.totalCount / rowsPerPage));
@@ -182,6 +220,10 @@ export const fetchOperation = async (
   let failedPages = 0;
 
   for (let pageNo = 2; pageNo <= requestedPages; pageNo += G2B_PAGE_BATCH_SIZE) {
+    if (Date.now() > deadlineMs) {
+      failedPages += requestedPages - pageNo + 1;
+      break;
+    }
     const pageNumbers = Array.from(
       { length: Math.min(G2B_PAGE_BATCH_SIZE, requestedPages - pageNo + 1) },
       (_, index) => pageNo + index,
@@ -284,6 +326,10 @@ const regionText = (item: G2bRawItem) => G2B_REGION_FIELDS
 export default {
   async fetch(request: Request) {
     if (request.method !== "GET") return json({ error: "GET 요청만 허용됩니다." }, 405);
+    const clientIp = (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "anonymous";
+    if (!checkG2bRateLimit(clientIp)) {
+      return json({ error: "나라장터 조회 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요." }, 429);
+    }
 
     const serviceKey = process.env.G2B_SERVICE_KEY;
     if (!serviceKey) return json({ error: "Vercel에 G2B_SERVICE_KEY가 설정되지 않았습니다." }, 503);
@@ -313,6 +359,7 @@ export default {
     if (rangeDays < 1) return json({ error: "시작일은 종료일보다 늦을 수 없습니다." }, 400);
     if (rangeDays > 90) return json({ error: "조회기간은 최대 90일까지 선택할 수 있습니다." }, 400);
     const dateRanges = splitDateRanges(beginDate, endDate);
+    const deadlineMs = Date.now() + G2B_TIME_BUDGET_MS;
 
     try {
       const primaryRequests: G2bRequest[] = dateRanges.flatMap((range) =>
@@ -332,6 +379,7 @@ export default {
           normalizedServiceKey,
           request.begin,
           request.end,
+          deadlineMs,
         )),
         4,
       );
@@ -344,7 +392,7 @@ export default {
 
       // 제목 검색이 완전히 빈 결과일 때만 무키워드 전체검색을 추가합니다.
       // 평소에는 대량 전체검색으로 30일 조회가 지연되지 않도록 합니다.
-      if (!fetchedItems.length) {
+      if (!fetchedItems.length && Date.now() <= deadlineMs) {
         const expandedRequests: G2bRequest[] = dateRanges.flatMap((range) =>
           G2B_OPERATIONS.map((operation) => ({
             operation,
@@ -360,6 +408,7 @@ export default {
             normalizedServiceKey,
             request.begin,
             request.end,
+            deadlineMs,
           )),
           4,
         );

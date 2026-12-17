@@ -10,6 +10,12 @@
   "functions": {
     "api/lh.ts": {
       "regions": ["icn1"]
+    },
+    "api/g2b.ts": {
+      "regions": ["icn1"]
+    },
+    "api/receipt-ocr.ts": {
+      "regions": ["icn1"]
     }
   }
 }

@@ -6,11 +6,51 @@ declare const process: { env: Record<string, string | undefined> };
 const SUPABASE_URL = process.env.SUPABASE_URL || "https://jqdvxmatbmmeubtoogvl.supabase.co";
 const SUPABASE_PUBLIC_KEY = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLISHABLE_KEY || "sb_publishable_83Pb_nHMoZCduendoRwE5w_uJqiuvH7";
 const MAX_BASE64_LENGTH = 6_000_000;
+const MAX_REQUEST_BYTES = 8_000_000;
+const UPSTREAM_TIMEOUT_MS = 10_000;
+const OCR_MAX_PER_MINUTE = 20;
+const OCR_MAX_PER_DAY = 200;
 const ADMIN_EMAILS = new Set(["jsd2973@gmail.com"]);
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/bmp", "image/webp"]);
 
 type AuthenticatedUser = { id?: string; email?: string };
 type OcrRequestBody = { image?: unknown; dataUrl?: unknown; mode?: unknown };
+
+const ocrUserBuckets = new Map<string, number[]>();
+
+export const resetOcrRateLimits = () => {
+  ocrUserBuckets.clear();
+};
+
+export const checkOcrRateLimit = (userId: string, now = Date.now()) => {
+  const key = String(userId || "").trim();
+  if (!key) return { allowed: false, reason: "사용자 식별자가 없습니다." };
+  const dayAgo = now - 86_400_000;
+  const minuteAgo = now - 60_000;
+  const recentDay = (ocrUserBuckets.get(key) || []).filter((ts) => ts > dayAgo);
+  const recentMinute = recentDay.filter((ts) => ts > minuteAgo);
+  if (recentMinute.length >= OCR_MAX_PER_MINUTE) {
+    ocrUserBuckets.set(key, recentDay);
+    return { allowed: false, reason: "분당 OCR 호출 한도를 초과했습니다. 잠시 후 다시 시도해 주세요." };
+  }
+  if (recentDay.length >= OCR_MAX_PER_DAY) {
+    ocrUserBuckets.set(key, recentDay);
+    return { allowed: false, reason: "일일 OCR 호출 한도를 초과했습니다. 관리자에게 문의하거나 직접 입력해 주세요." };
+  }
+  recentDay.push(now);
+  ocrUserBuckets.set(key, recentDay);
+  return { allowed: true, reason: "" };
+};
+
+const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs = UPSTREAM_TIMEOUT_MS) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 const json = (data: unknown, status = 200, request?: Request) => {
   const origin = request?.headers.get("origin") || "";
@@ -27,13 +67,15 @@ const json = (data: unknown, status = 200, request?: Request) => {
   return new Response(JSON.stringify(data), { status, headers });
 };
 
-const isAllowedOrigin = (origin: string) => {
+export const isAllowedOrigin = (origin: string) => {
   try {
     const url = new URL(origin);
-    return url.protocol === "https:"
-      && (url.hostname === "taemyung-erp.vercel.app" || url.hostname.endsWith(".vercel.app"))
-      || (url.protocol === "http:"
-        && (url.hostname === "localhost" || url.hostname === "127.0.0.1"));
+    if (url.protocol === "https:") {
+      return url.hostname === "taemyung-erp.vercel.app"
+        || /^taemyung-erp-[a-z0-9-]+\.vercel\.app$/i.test(url.hostname);
+    }
+    return url.protocol === "http:"
+      && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
   } catch {
     return false;
   }
@@ -48,7 +90,7 @@ const getAuthenticatedUser = async (request: Request): Promise<AuthenticatedUser
   const token = bearerToken(request);
   if (!token) return null;
 
-  const response = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+  const response = await fetchWithTimeout(`${SUPABASE_URL}/auth/v1/user`, {
     headers: {
       apikey: SUPABASE_PUBLIC_KEY,
       authorization: `Bearer ${token}`,
@@ -69,7 +111,7 @@ const hasReceiptOcrAccess = async (user: AuthenticatedUser, request: Request, mo
     email: `eq.${email}`,
     limit: "1",
   });
-  const response = await fetch(`${SUPABASE_URL}/rest/v1/user_permissions?${query.toString()}`, {
+  const response = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/user_permissions?${query.toString()}`, {
     headers: {
       apikey: SUPABASE_PUBLIC_KEY,
       authorization: `Bearer ${bearerToken(request)}`,
@@ -157,11 +199,15 @@ export default {
     }
 
     const contentLength = Number(request.headers.get("content-length") || 0);
-    if (contentLength > 8_000_000) return json({ error: "영수증 이미지가 너무 큽니다." }, 413, request);
+    if (contentLength > MAX_REQUEST_BYTES) return json({ error: "영수증 이미지가 너무 큽니다." }, 413, request);
 
     let body: OcrRequestBody;
     try {
-      body = await request.json() as OcrRequestBody;
+      const rawText = await request.text();
+      if (new TextEncoder().encode(rawText).byteLength > MAX_REQUEST_BYTES) {
+        return json({ error: "영수증 이미지가 너무 큽니다." }, 413, request);
+      }
+      body = JSON.parse(rawText) as OcrRequestBody;
     } catch {
       return json({ error: "영수증 이미지 요청을 읽지 못했습니다." }, 400, request);
     }
@@ -170,6 +216,11 @@ export default {
     const user = await getAuthenticatedUser(request).catch(() => null);
     if (!user || !(await hasReceiptOcrAccess(user, request, mode).catch(() => false))) {
       return json({ error: "OCR 사용 권한이 없습니다." }, 403, request);
+    }
+
+    const rate = checkOcrRateLimit(String(user.id || user.email || ""));
+    if (!rate.allowed) {
+      return json({ error: rate.reason }, 429, request);
     }
 
     const apiKey = String(
@@ -185,7 +236,7 @@ export default {
     if (!image) return json({ error: "지원하는 이미지 형식이 아니거나 이미지가 너무 큽니다." }, 415, request);
 
     try {
-      const visionResponse = await fetch(`https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(apiKey)}`, {
+      const visionResponse = await fetchWithTimeout(`https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(apiKey)}`, {
         method: "POST",
         headers: { "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify({
