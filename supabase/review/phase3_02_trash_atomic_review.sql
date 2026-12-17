@@ -186,6 +186,9 @@ grant execute on function public.move_record_to_trash_atomic(text, text, text, t
 --    - 본문 복원 + 연결 복원 + 휴지통 삭제를 한 트랜잭션으로 처리
 --    - 이미 존재하는 ID, 원본 구매 누락, 삭제 후 소진된 구매수량 초과 시 명시적 중단(롤백)
 -- ----------------------------------------------------------------------------
+create or replace function private.erp_restore_author_exists(p_id uuid) returns boolean language sql stable security definer set search_path='' as $$ select exists(select 1 from private.erp_caller_role_info() where is_admin and caller_uid is not null) and exists(select 1 from auth.users u where u.id=p_id) $$;
+revoke all on function private.erp_restore_author_exists(uuid) from public,anon,authenticated;
+grant execute on function private.erp_restore_author_exists(uuid) to authenticated;
 create or replace function public.restore_deleted_record_atomic(
   p_trash_id text
 )
@@ -315,7 +318,7 @@ begin
         coalesce(link ->> 'maintenance_title_snapshot', ''),
         case
           when nullif(link ->> 'created_by', '') is not null
-               and exists (select 1 from auth.users u where u.id = (link ->> 'created_by')::uuid)
+               and private.erp_restore_author_exists((link ->> 'created_by')::uuid)
           then (link ->> 'created_by')::uuid
           else null
         end,

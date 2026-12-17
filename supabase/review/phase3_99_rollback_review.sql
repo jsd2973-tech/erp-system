@@ -30,6 +30,7 @@ drop function if exists public.save_purchase_safe(jsonb, bigint, boolean, text);
 drop function if exists public.save_purchase_safe(jsonb, bigint, boolean);
 drop function if exists public.move_record_to_trash_atomic(text, text, text, text, text);
 drop function if exists public.restore_deleted_record_atomic(text);
+drop function if exists private.erp_restore_author_exists(uuid);
 drop function if exists public.restore_erp_backup_atomic(jsonb, jsonb);
 drop function if exists public.restore_erp_backup_atomic(jsonb);
 

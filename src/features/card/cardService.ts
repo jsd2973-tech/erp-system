@@ -38,6 +38,9 @@ export const createCardService = (supabase: CardSupabaseClient) => ({
   saveCardUse: (cardUse: CardUse) =>
     supabase.from("card_uses").upsert(cardUse),
 
+  getCardUse: (cardUseId: string) =>
+    supabase.from("card_uses").select("*").eq("id", cardUseId).single(),
+
   deleteCardUse: (cardUseId: string) =>
     supabase.from("card_uses").delete().eq("id", cardUseId),
 

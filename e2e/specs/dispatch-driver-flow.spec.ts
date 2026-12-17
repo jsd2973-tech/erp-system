@@ -25,6 +25,8 @@ const openDispatchView = async (page: Page, view: "dispatch_status" | "dispatch_
 
 test("@regression 배차 운행·GPS·정정·운송실적 핵심 흐름", async ({ page, browser, e2e }) => {
   const env = readE2EEnvironment();
+  // Three network-backed trips plus corrections on a remote test project.
+  test.setTimeout(120_000);
   test.skip(!env.driverEmail || !env.driverPassword, "Dispatch browser E2E requires the dedicated test-only E2E_DRIVER_EMAIL and E2E_DRIVER_PASSWORD account.");
   await loginAsE2EAdmin(page);
 
@@ -264,7 +266,7 @@ test("@regression 배차 운행·GPS·정정·운송실적 핵심 흐름", async
     expect(corrections?.map((row) => row.action)).toEqual(["하차완료 취소", "상차완료 취소", "운행시작 취소"]);
     expect(corrections?.[0].reason).toBe(`${e2e.prefix} E2E correction`);
   } finally {
-    // Keep the workflow's 45s budget; fixture cleanup needs its own network time.
+    // Allow a separate cleanup budget after the multi-trip scenario.
     // All assertions above keep their original deadlines and retries remain zero.
     test.setTimeout(test.info().timeout + 30_000);
     try {

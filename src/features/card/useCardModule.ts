@@ -283,9 +283,11 @@ export const useCardModule = ({
 
   const deleteCardUse = async (id: string) => {
     if (!canEditDeleteRecords) return window.alert("삭제는 관리자만 가능합니다.");
-    const target = records.find((item) => item.id === id);
-    if (!target) return window.alert("삭제할 카드사용내역을 찾지 못했습니다.");
     if (!window.confirm("카드사용내역을 휴지통으로 이동할까요?")) return;
+    // A late list refresh can still hold the value from before the last edit.
+    const { data: latest, error: readError } = await service.getCardUse(id);
+    if (readError || !latest) return window.alert("최신 카드 내역을 확인하지 못해 삭제를 중단했습니다.");
+    const target = normalizeCardUse(latest);
 
     const ok = await moveToTrash({
       source_table: "card_uses",
