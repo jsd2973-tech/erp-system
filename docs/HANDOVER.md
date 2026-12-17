@@ -52,15 +52,15 @@
 ## 4. 현재 진행 중인 작업 · 미완료 작업 · 다음 권장 작업
 
 ### 현재 진행 중인 작업
-- 공동 문서 작성 및 검수 완료. 최신 브랜치와 병합 상태는 GitHub에서 확인한다. 문서 변경으로 배포 SHA가 바뀔 수 있으므로 기능 기준과 현재 배포를 구분한다.
+- **`fix/erp-phase6-stability` (Antigravity, 검토·CI E2E 대기)**: 6차 안정화 및 기능 보완 완료 (유류 VAT/OCR/동일일 2회 주유/수정 보강, 배차·운송실적 취소/휴지통 제외·1,000행 페이지네이션·기사 모바일 청크 조회, 나라장터/LH/OCR 호출량 제한·타임아웃·CORS 축소, 콤마 금액 입력·부가세 0원 템플릿 보존·PDF Object URL 정리·비동기 레이스 가드, 설비 RLS·배차 푸시 제한 검토/원복 SQL 작성).
+  - 단위 테스트 **212/212 통과** (기존 203 + 신규 9), 빌드·E2E 타입검사 통과, ESLint **179 errors / 10 warnings** (신규 0건), 로컬 PG16 (`R01`~`P02`) 전체 통과.
+  - **미실행**: Playwright 브라우저 E2E(PC·모바일, `VITE_ENABLE_ATOMIC_ERP` ON/OFF) — 본 VM에 테스트 Supabase 자격증명 및 Chromium 미설치로 GitHub Actions CI(`.github/workflows/e2e.yml`)에서 최종 확인 필요.
 - **복구 주의** — 12월 17일 수동 백업은 정비 연결 2건 수정 전 자료다. [백업 범위와 복구 절차](./DEPLOYMENT_GUIDE.md#manual-backup)를 확인한다. 다음 백업은 수정 후 데이터와 첨부 원본을 포함하고, 격리 환경에서 복원 검증할 것.
 
 ### 미완료 작업 / 다음 권장 작업 (상세는 `docs/KNOWN_ISSUES.md` 참조)
-1. **[P0 보안·권한]** `api/g2b.ts` 및 `api/lh.ts`에 Supabase JWT 인증·타임아웃 추가, `dispatch_push` 수신 대상 권한 필터 복구, 설비 현황 RLS 헬퍼(`erp_can_read/manage_maintenance_equipment`) Fail-Open 제거
-2. **[P0 금액 정확성]** 유류 OCR `contextQuantityForUnitPrice` 항진 조건 수정 및 유류 단가 부가세 포함/별도 기준 통일
-3. **[P1 배차·성능]** 휴지통/취소 배차의 완료 운행이 운송실적·KPI에 합산되는 문제 수정, `dispatch_order_vehicles` 1,000건 초과 시 절단 및 `ASC`/`DESC` 불일치 해소
-4. **[P1 안정성]** 유류·배차·기초정보 중복 제출 `useRef` 가드 보완, `App.tsx` PDF `URL.createObjectURL` 메모리 누수 해제
-5. **[P2 품질·유지보수]** 기존 ESLint 오류 179개 점진적 해소 및 CI에 `npm run lint` 편입, 2.8MB 단일 번들 청크 분할
+1. **[CI/E2E]** `fix/erp-phase6-stability` PR 생성 후 GitHub Actions Playwright E2E(`atomic: true/false`, PC·모바일 40개) 통과 확인
+2. **[운영 확인 필요 — DB 검토 SQL]** `supabase/review/phase6_01_security_push_and_equipment_rls_review.sql`(설비현황 RLS Fail-Open 제거 + 배차 푸시 수신자 제한)과 운영 실제 `pg_policies`/배차 푸시 트리거 대조 및 테스트 DB 검증 후 적용 여부 결정
+3. **[P2 품질·유지보수]** 기존 ESLint 오류 179개 점진적 해소 및 CI에 `npm run lint` 편입, 2.84MB 단일 번들 청크 분할, 초기 핵심 17개 테이블 운영 RLS 코드화
 
 ---
 
@@ -86,7 +86,7 @@
 
 | 브랜치 | 담당 | 상태 | 주요 수정 파일 | 비고 |
 |---|---|---|---|---|
-| `main` (기능 기준 `6fb9ac8`) | 공통 기준선 | **PR #120 반영 완료** | — | PR #120 병합 완료, 직접 수정 금지 |
-| `docs/erp-shared-handover` | Antigravity · Codex | 문서 작성 및 교차 검수 완료 | `AGENTS.md`, `README.md`, `docs/*.md` | 문서 전용, 코드·DB 무변경 |
+| `main` (기능 기준 `6fb9ac8`, 문서 기준 `d0388a5`) | 공통 기준선 | **운영 배포 중** | — | PR #120·#121 병합 완료, 직접 수정 금지 |
+| `fix/erp-phase6-stability` | Antigravity | 구현·단위/로컬PG16 검증 완료 (Codex/CI 검토 대기) | `src/features/fuel/*`, `src/features/dispatch/*`, `api/*`, `vercel.json`, `src/features/card/useCardModule.ts`, `src/features/maintenance/maintenanceModel.ts`, `src/features/master-data/useMasterDataModule.ts`, `src/features/bidding/useBidding.ts`, `src/App.tsx`, `supabase/review/phase6_*`, `tests/phase6-stability.test.mjs`, `docs/*.md` | `main` 미병합, 운영 DB·배포 미반영 |
 
 > 새 작업을 시작하는 AI는 작업 시작 시 이 표에 자신의 브랜치·담당·수정 예정 파일을 기록하고, PR 병합 완료 시 정리합니다.

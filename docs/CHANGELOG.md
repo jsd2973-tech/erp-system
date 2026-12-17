@@ -6,6 +6,21 @@
 
 ## 1. 주요 운영 반영 및 개발 이력 (최신순)
 
+### [2026-12-17] 6차 안정화 및 기능 보완 (`fix/erp-phase6-stability`, 미병합·미배포)
+- **담당 AI / 검토자**: Antigravity 구현 / Codex·CI 검토 대기
+- **브랜치**: `fix/erp-phase6-stability` (기준: `origin/main` @ `d0388a5`)
+- **주요 변경 내용**:
+  - **유류관리**: 단가 부가세 별도/포함 모드(`FuelUnitPriceVatMode`) 및 OCR/빠른선택 자동 추론(`inferFuelUnitPriceVatMode`), 합계 역산(`resolveFuelEntryAmounts`), `contextQuantityForUnitPrice` 항진 오류 수정, 주유내역 수정 화면에 수량·단가·공급가액·부가세·합계 수정 기능 보강, 동일 일자·차량·금액 2회 주유 결정적 순번 지문(`|#2`) 도입(1회차 하위 호환 및 재업로드 중복 방지), 영수증 교체 대상 ref 고정 및 중복 제출/월 전환 레이스 가드
+  - **배차·운송실적**: 취소·휴지통 배차의 완료 운행을 `summarizeResults`·`transportResultsService`·`dispatchStatusService`·`summarizeDispatchOverview`에서 제외 및 중복 운행 제거, `dispatchService.fetchAllDispatchTableRows`로 9개 테이블 1,000행 제한 누락 방지, `dispatchMobileService` 100건 청크 조회(HTTP 414 방지) 및 전일 미완료 운행 보존, `buildDailySummary` 최신 활동 시간 역전 수정
+  - **보안·외부 API**: `api/g2b.ts`·`api/lh.ts` 비로그인 조회 유지 + IP별 분당 30회 제한 + fetch 타임아웃/8.5초 예산 + LH `partial` 비캐시 + `vercel.json` `icn1` 리전 지정; `api/receipt-ocr.ts` CORS 허용 범위 축소 + 사용자별 분당 20회/일일 200회 제한 + 10초 타임아웃 + 실제 바이트 크기 검증; 설비현황 RLS Fail-Open 제거 및 배차 푸시 수신자 제한 검토/원복 SQL(`supabase/review/phase6_01_*`, `phase6_99_*`) 작성(운영 미실행)
+  - **입력·성능**: 법인카드·정비·품목 콤마 포함 금액 입력 처리, 정비 템플릿 복사 시 명시적 부가세 0원 유지, `App.tsx` 렌더 중 PDF `URL.createObjectURL` 누수 제거(`openLocalPdfFile` + `revokePdfObjectUrl`), `useBidding.ts`·`App.tsx(loadAll)` 비동기 레이스 가드
+- **검증 결과**:
+  - 단위 테스트: `npm run test:unit` **212/212 통과** (기존 203 + 6차 신규 9)
+  - 빌드 / E2E 타입 / 린트: `npm run build` 성공, `npm run test:e2e:typecheck` 통과, `npm run lint` **179 errors, 10 warnings** (신규 오류 0건)
+  - 로컬 PostgreSQL 16: `bash scripts/run-phase3-local-pg-tests.sh` 전체 통과 (`R01`~`P02`)
+  - Playwright 브라우저 E2E (PC·모바일, ON/OFF): 본 VM에 테스트 Supabase 자격증명·Chromium 미설치로 **미실행** (GitHub Actions CI 검증 필요)
+- **운영 배포 / DB 적용 여부**: **미배포 / 운영 DB 미적용**
+
 ### [2026-12-17] 공동 인수인계 문서 작성 및 교차 검수
 
 - Antigravity가 작성한 `33d79b8`을 Codex가 기능 기준 `6fb9ac8` 및 운영 점검 기록과 대조했다.
