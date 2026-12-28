@@ -1,7 +1,7 @@
-import { merchantHistory } from "./merchantHistory";
+import { merchantHistory, correctedShop, correctionKey } from "./merchantHistory";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from "react";
 import type { CardReceiptUploadTools, createCardService } from "./cardService";
-import { buildCardNumberMap, CARD_DRAFT_KEY, createEmptyCardForm, getCardOcrFeedback, mergeCardOcrForm, normalizeCardUse } from "./cardModel";
+import { buildCardNumberMap, CARD_DRAFT_KEY, createEmptyCardForm, clearReceiptFields, receiptNotice, mergeCardOcrForm, normalizeCardUse } from "./cardModel";
 import type { CardForm, CardOcrState, CardOcrTouchedFields, CardSearch, CardUse } from "./cardTypes";
 import { requestCardReceiptOcr } from "./cardOcr";
 
@@ -68,6 +68,7 @@ export const useCardModule = ({
   const [cardOcrMessage, setCardOcrMessage] = useState("");
   const cardSavingRef = useRef(false);
   const cardInputTouchedRef = useRef<CardOcrTouchedFields>({ date: false, place: false, amount: false });
+  const scan = useRef({ source: "", key: "", auto: {} as Partial<CardForm>, allowCorrection: false });
   const cardFormRef = useRef(cardForm);
   cardFormRef.current = cardForm;
   const [cardSearch, setCardSearch] = useState<CardSearch>({ from: "", to: "", user_name: "", place: "" });
@@ -98,6 +99,7 @@ export const useCardModule = ({
   };
 
   const clearCardForm = () => {
+    scan.current.source = "";
     setCardForm(createEmptyCardForm(todayKey()));
     setEditingCardUseId("");
     cardInputTouchedRef.current = { date: false, place: false, amount: false };
@@ -157,24 +159,39 @@ export const useCardModule = ({
   const applyCardOcrResult = (input: Awaited<ReturnType<typeof requestCardReceiptOcr>>) => {
     const current = cardFormRef.current;
     const touched = cardInputTouchedRef.current;
-    const merchant = history.resolve(input.merchant || "", input.businessId);
+    const corrected = correctedShop(scan.current.key, records, input.merchant || "");
+    const merchant = corrected || history.resolve(input.merchant || "", input.businessId);
     const result = merchant ? { ...input, merchant } : input;
     const suggestion = !current.place && !touched.place && !input.businessId ? history.suggest(merchant) : undefined;
-    const feedback = getCardOcrFeedback(result, current, touched, todayKey());
-
-    setCardForm((previous) => mergeCardOcrForm(previous, result, cardInputTouchedRef.current, todayKey()));
-    setCardOcrState(feedback.state);
-    setCardOcrMessage(suggestion ? feedback.message + " 기존 사용처 후보 「" + suggestion + "」를 확인해 주세요." : feedback.message);
+    const known = !!corrected || records.some(row => row.place === merchant);
+    const today = todayKey();
+    const fields = { ...touched };
+    const merged = mergeCardOcrForm(current, result, fields, today);
+    scan.current.auto = {
+      date: merged.date !== current.date ? merged.date : undefined,
+      place: merged.place !== current.place ? merged.place : undefined,
+      amount: merged.amount !== current.amount ? merged.amount : undefined,
+    };
+    scan.current.allowCorrection = !fields.place && !current.place && !editingCardUseId;
+    setCardForm(previous => mergeCardOcrForm(previous, result, fields, today));
+    setCardOcrState("success");
+    const notice = receiptNotice(result, current, fields, today, known);
+    setCardOcrMessage(suggestion ? notice + " 기존 사용처 후보 「" + suggestion + "」" : notice);
   };
 
-  const analyzeCardReceipt = async (file: File) => {
+  const analyzeCardReceipt = async (file: File, source: string) => {
+    scan.current = { source, key: "", auto: {}, allowCorrection: false };
     setCardOcrState("analyzing");
     setCardOcrMessage("영수증 분석 중...");
 
     try {
       const result = await requestCardReceiptOcr(file, accessToken);
+      const key = await correctionKey(result.businessId);
+      if (scan.current.source !== source) return;
+      scan.current.key = key;
       applyCardOcrResult(result);
     } catch (error: unknown) {
+      if (scan.current.source !== source) return;
       setCardOcrState("error");
       const message = String((error as { message?: unknown })?.message || "OCR 분석에 실패했습니다.");
       setCardOcrMessage(message.includes("직접 입력") ? message : `${message} 직접 입력해 주세요.`);
@@ -198,7 +215,9 @@ export const useCardModule = ({
         const nextUrls = [...(previous.image_urls || []), ...uploadedUrls];
         return { ...previous, image_urls: nextUrls, image_url: nextUrls[0] || previous.image_url };
       });
-      if (ocrFile) await analyzeCardReceipt(ocrFile);
+      if (ocrFile && !scan.current.source && uploadedUrls.length) {
+        await analyzeCardReceipt(ocrFile, uploadedUrls.find(url => !url.includes("erp_file=audio")) || uploadedUrls[0]);
+      }
     } catch (error: unknown) {
       const message = String((error as { message?: unknown })?.message || "영수증 첨부에 실패했습니다.");
       setCardOcrState("error");
@@ -237,6 +256,11 @@ export const useCardModule = ({
       const { error } = await service.saveCardUse(payload);
       if (error) return window.alert(`카드사용 저장 실패: ${error.message}`);
 
+      const { key, source, allowCorrection } = scan.current;
+      if (key && source && allowCorrection && cardInputTouchedRef.current.place &&
+          payload.image_urls?.length === 1 && payload.image_urls[0] === source) {
+        try { localStorage.setItem(key, payload.id); } catch { /* optional device memory */ }
+      }
       setRecords((previous) =>
         isEditing
           ? previous.map((cardUse) => (cardUse.id === editingCardUseId ? payload : cardUse))
@@ -265,6 +289,7 @@ export const useCardModule = ({
   };
 
   const editCardUse = (cardUse: CardUse) => {
+    scan.current.source = "";
     setEditingCardUseId(cardUse.id);
     cardInputTouchedRef.current = {
       date: Boolean(cardUse.date),
@@ -352,10 +377,22 @@ export const useCardModule = ({
     },
     onMemoChange: (memo: string) => setCardForm({ ...cardForm, memo }),
     onAttachmentChange: handleCardAttachmentChange,
-    onRemoveAttachment: (removeIndex: number) => setCardForm((previous) => {
-      const nextUrls = (previous.image_urls || []).filter((_, index) => index !== removeIndex);
-      return { ...previous, image_urls: nextUrls, image_url: nextUrls[0] || "" };
-    }),
+    onRemoveAttachment: (removeIndex: number) => {
+      const active = scan.current;
+      const removed = !!active.source && cardForm.image_urls?.[removeIndex] === active.source;
+      const touched = { ...cardInputTouchedRef.current };
+      if (removed) {
+        scan.current = { source: "", key: "", auto: {}, allowCorrection: false };
+        setCardOcrState("idle");
+        setCardOcrMessage("");
+      }
+      const today = todayKey();
+      setCardForm(previous => {
+        const nextUrls = (previous.image_urls || []).filter((_, index) => index !== removeIndex);
+        const next = removed ? clearReceiptFields(previous, active.auto, touched, today) : previous;
+        return { ...next, image_urls: nextUrls, image_url: nextUrls[0] || "" };
+      });
+    },
     onSave: saveCardUse,
     onReset: resetCardForm,
   };
