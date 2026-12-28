@@ -1,4 +1,4 @@
-import { merchantHistory, correctedShop, correctionKey } from "./merchantHistory";
+import { merchantHistory, vendorMatch, correctedShop, correctionKey } from "./merchantHistory";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from "react";
 import type { CardReceiptUploadTools, createCardService } from "./cardService";
 import { buildCardNumberMap, CARD_DRAFT_KEY, createEmptyCardForm, clearReceiptFields, receiptNotice, mergeCardOcrForm, normalizeCardUse } from "./cardModel";
@@ -24,6 +24,7 @@ type CardTrashRecord = {
 
 export type UseCardModuleOptions = {
   records: CardUse[];
+  vendors: { name: string; code: string }[];
   setRecords: Dispatch<SetStateAction<CardUse[]>>;
   menuTab: string;
   setMenuTab: Dispatch<SetStateAction<string>>;
@@ -43,6 +44,7 @@ export type UseCardModuleOptions = {
 
 export const useCardModule = ({
   records,
+  vendors,
   setRecords,
   menuTab,
   setMenuTab,
@@ -159,11 +161,12 @@ export const useCardModule = ({
   const applyCardOcrResult = (input: Awaited<ReturnType<typeof requestCardReceiptOcr>>) => {
     const current = cardFormRef.current;
     const touched = cardInputTouchedRef.current;
+    const match = vendorMatch(vendors, input.merchant || "", input.businessId);
     const corrected = correctedShop(scan.current.key, records, input.merchant || "");
-    const merchant = corrected || history.resolve(input.merchant || "", input.businessId);
-    const result = merchant ? { ...input, merchant } : input;
+    const merchant = match.conflict ? "" : match.label || corrected || history.resolve(input.merchant || "", input.businessId);
+    const result = { ...input, merchant: merchant || undefined };
     const suggestion = !current.place && !touched.place && !input.businessId ? history.suggest(merchant) : undefined;
-    const known = !!corrected || records.some(row => row.place === merchant);
+    const known = !!match.label || !!corrected || records.some(row => row.place === merchant);
     const today = todayKey();
     const fields = { ...touched };
     const merged = mergeCardOcrForm(current, result, fields, today);

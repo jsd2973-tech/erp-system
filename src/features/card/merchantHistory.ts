@@ -86,3 +86,27 @@ export function correctedShop(key: string, rows: readonly (Row & { id: string })
   } catch { return ""; }
   return "";
 }
+
+type MerchantVendor = { name: string; code: string };
+const legalName = (name: string) => compact(name).replace(/^(?:㈜|\(주\)|주식회사)|(?:㈜|\(주\)|주식회사)$/g, "");
+
+export function vendorMatch(vendors: readonly MerchantVendor[], raw: string, businessId?: string) {
+  const { name, id } = split(raw);
+  if (id && businessId && id !== businessId) return { conflict: true };
+  const number = businessId || id;
+  const key = legalName(name);
+  if ((!key || key.length < 3) && !number) return {};
+  const byName = vendors.filter(v => v.name && legalName(v.name) === key);
+  if (!number) return byName.length === 1 ? { label: byName[0].name } : {};
+  if (!/^\d{10}$/.test(number)) return { conflict: true };
+  const sameId = vendors.filter(v => v.name && (v.code || "").replace(/[-\s]/g, "") === number);
+  if (!sameId.length && !byName.length) return {};
+  if (sameId.length !== 1) return { conflict: true };
+  const vendor = sameId[0];
+  const target = legalName(vendor.name);
+  if (!key || key === target) return { label: vendor.name };
+  if (byName.length || /(?:점|지사|영업소|센터)$/.test(key) || /(?:점|지사|영업소|센터)$/.test(target)) return { conflict: true };
+  const typo = key.length >= 4 && key.length === target.length &&
+    [...key].filter((c, i) => c !== target[i]).length === 1;
+  return typo ? { label: vendor.name } : { conflict: true };
+}
