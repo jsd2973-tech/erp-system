@@ -69,4 +69,4 @@ Codex 자체 검토 · 기준 d0388a5. 카드 merchantHistory, receiptOcr, useCa
 
 ## 2026-12-28 · fix/card-receipt-review
 
-Codex 자체 검토 · 기준 508a1b1. api/receipt-ocr, receiptOcr, useCardModule, merchantHistory, cardModel, tests/cardSlip.test.mjs에서 카드 전표 상호·일자·승인액 선별과 사진 교체 및 기기 내 수정 이력 처리. 격리 테스트 16건, 타입 검사 통과. 전체 빌드와 회귀 검사는 CI 대기, 로컬 전체 체크아웃 인증 제한으로 린트 미실행. 운영 반영 전.
+Codex 자체 검토 · 기준 508a1b1. api/receipt-ocr, receiptOcr, useCardModule, merchantHistory, cardModel, tests/cardSlip.test.mjs에서 카드 전표 상호·일자·승인액 선별과 사진 교체 및 기기 내 수정 이력 처리. 격리 테스트 17건, 타입 검사 통과. 전체 빌드와 회귀 검사는 CI 대기, 로컬 전체 체크아웃 인증 제한으로 린트 미실행. 운영 반영 전.

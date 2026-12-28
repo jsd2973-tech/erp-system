@@ -99,7 +99,7 @@ export const useCardModule = ({
   };
 
   const clearCardForm = () => {
-    scan.current.source = "";
+    scan.current = { source: "", key: "", auto: {}, allowCorrection: false };
     setCardForm(createEmptyCardForm(todayKey()));
     setEditingCardUseId("");
     cardInputTouchedRef.current = { date: false, place: false, amount: false };
@@ -215,7 +215,7 @@ export const useCardModule = ({
         const nextUrls = [...(previous.image_urls || []), ...uploadedUrls];
         return { ...previous, image_urls: nextUrls, image_url: nextUrls[0] || previous.image_url };
       });
-      if (ocrFile && !scan.current.source && uploadedUrls.length) {
+      if (ocrFile && uploadedUrls.length && (!scan.current.source || !Object.values(scan.current.auto).some(Boolean))) {
         await analyzeCardReceipt(ocrFile, uploadedUrls.find(url => !url.includes("erp_file=audio")) || uploadedUrls[0]);
       }
     } catch (error: unknown) {
@@ -289,7 +289,7 @@ export const useCardModule = ({
   };
 
   const editCardUse = (cardUse: CardUse) => {
-    scan.current.source = "";
+    scan.current = { source: "", key: "", auto: {}, allowCorrection: false };
     setEditingCardUseId(cardUse.id);
     cardInputTouchedRef.current = {
       date: Boolean(cardUse.date),

@@ -38,7 +38,7 @@ test("제거한 사진의 자동 입력만 해제", () => {
   assert.deepEqual(clearReceiptFields(form,form,{place:true},"today"),{place:"수정",date:"today",amount:""});
 });
 test("미인식 항목만 안내", () => {
-  assert.equal(receiptNotice(parse("거래일 2026-12-28\n승인금액 5,000"),{place:"",date:"",amount:""},{},"",false),"상호명 확인이 필요합니다.");
+  assert.equal(receiptNotice(parse("거래일 2026-12-28\n승인금액 5,000"),{place:"",date:"",amount:""},{},"",false),"날짜·총합계 자동 입력. 상호명 확인이 필요합니다.");
 });
 test("수정한 상호는 동일 번호, 조회 가능한 기록에서만 복원", async () => {
   const key = await correctionKey("0000000000");
@@ -49,4 +49,8 @@ test("수정한 상호는 동일 번호, 조회 가능한 기록에서만 복원
   assert.equal(correctedShop(key,rows,"다른가게"),"");
   assert.equal(correctedShop(key,[],""),"");
   assert.equal(correctedShop(await correctionKey("0000000001"),rows,""),"");
+});
+test("직접 입력한 세 항목은 모두 유지 안내", () => {
+  const form = {place:"직접입력",date:"2026-01-01",amount:"100"};
+  assert.equal(receiptNotice({merchant:"기타",date:"2026-02-01",totalAmount:200},form,{place:true,date:true,amount:true},"",false),"기존에 입력한 날짜·상호명·금액은 유지했습니다.");
 });

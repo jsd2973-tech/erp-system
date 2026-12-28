@@ -110,6 +110,6 @@ export function receiptNotice(result: ReceiptOcrResult, form: CardForm, touched:
     !touched.date && (!form.date || form.date === today) && (!result.date || (result.confidence?.date ?? 0) < 0.9) && "결제일",
     !touched.amount && !form.amount && (!result.totalAmount || (result.confidence?.totalAmount ?? 0) < 0.9) && "금액",
   ].filter(Boolean);
-  if (review.length) return review.join("·") + " 확인이 필요합니다.";
-  return applied.length ? applied.join("·") + " 자동 입력 완료" : "기존 입력값을 유지했습니다.";
+  if (review.length) return (applied.length ? applied.join("·") + " 자동 입력. " : "") + review.join("·") + " 확인이 필요합니다.";
+  return applied.length ? applied.join("·") + " 자동 입력 완료" : "기존에 입력한 날짜·상호명·금액은 유지했습니다.";
 }
