@@ -62,3 +62,27 @@ export function merchantHistory(rows: readonly Row[]) {
   };
   return { resolve, suggest };
 }
+
+// Store only a reference to a corrected record. Use it only while the record remains visible.
+export async function correctionKey(id?: string) {
+  if (!id || !/^\d{10}$/.test(id)) return "";
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("card-place:" + id));
+    return "erp:card-place:" + Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("");
+  } catch { return ""; }
+}
+
+export function correctedShop(key: string, rows: readonly (Row & { id: string })[], raw: string) {
+  if (!key) return "";
+  try {
+    const ref = localStorage.getItem(key);
+    const saved = rows.find(row => row.id === ref)?.place.trim();
+    if (!saved) return "";
+    const name = compact(raw);
+    const prior = compact(saved);
+    if (!name || name === prior || (name.startsWith(prior) && /^[,·]/.test(name.slice(prior.length)))) return saved;
+    if (name.length >= 4 && name.length === prior.length && !name.endsWith("점") &&
+      [...name].filter((c, i) => c !== prior[i]).length === 1) return saved;
+  } catch { return ""; }
+  return "";
+}

@@ -1,4 +1,4 @@
-import { parseReceiptOcr, type ReceiptOcrResult } from "../src/features/card/receiptOcr.js";
+import { parseCardSlip, type ReceiptOcrResult } from "../src/features/card/receiptOcr.js";
 import { parseFuelReceiptOcr, type FuelReceiptOcrResult } from "../src/features/fuel/fuelReceiptOcr.js";
 
 declare const process: { env: Record<string, string | undefined> };
@@ -224,7 +224,7 @@ export default {
         }, 200, request);
       }
 
-      const result = parseReceiptOcr(visionBody);
+      const result = parseCardSlip(visionBody);
       return json({
         date: result.date,
         merchant: result.merchant,

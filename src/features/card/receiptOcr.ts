@@ -290,3 +290,96 @@ export const parseReceiptOcr = (input: unknown): ReceiptOcrResult => {
     },
   };
 };
+
+// Card slips have different evidence from fuel invoices. Never promote a line by position alone.
+const shopLabel = /^[\s|*[\]【】]*(?:상\s*호(?:\s*명)?|가\s*맹\s*점(?:\s*명)?|매장명|점포명|판매자명|사업장명|업체명|상점명|merchant(?: name)?)(?:\s*[\]】:：=|.-]\s*|\s+|$)/i;
+const metadata = /(?:\s+|[|,;/]\s*)(?:(?:대표(?:자)?|전화|주소|사업자(?:등록)?번호|등록번호|TEL|FAX|가맹점번호|사업장소재지)\s*[:：]?|0\d{1,2}[- ]\d{3,4}[- ]\d{4}|\d{3}-\d{2}-\d{5})/i;
+const boilerplate = /정산|부가가치|거스름|현금|비과세|재발급|단말기|감사|주세요|습니다|입니다|하세요|카운타|계산대|인쇄|담당자|매장용|계산서|가맹점용|사본|매출표|판매내역|구매내역|판매전표|발급|결과|공급자|신청|명세|매출전표|전표|영수|고객용|보관용|재발행|재출력|품명|품목|상품|수량|단가|할인|면세|과세|과표|부가|합산|결제|거래|판매금|일시불|교환|환불|취소|감사|방문|이용해|안내|문의|확인|영업시간|주문|포스|직원|연락처|적립|쿠폰|바코드|서명|카운터|결재|고유번호|RECEIPT|CUSTOMER|APPROVAL|TOTAL|THANK|COPY|https?|www\.|@/i;
+const address = /^(?:서울|부산|대전|대구|광주|인천|울산|세종|경기|충남|충북|전남|전북|경남|경북|제주|강원)(?:특별자치[시도]|광역시|특별시|[시도])?\s|(?:시|군|구)\s+\S+(?:읍|면|동|구)\s|(?:로|길|동|리)\s*\d+(?:번길|번지|\s|$)/;
+const business = /^(?:㈜|\(주\)|주식회사)|(?:공구|산업|물류|철물|철물점|상사|유통|테크|기계|볼트|호스|마트|슈퍼|식당|음식점|주유소|충전소|약국|택배|화물|카페|철강|상회|건재|건설|정비소|대리점|지점|본점|점)$/;
+const idPattern = /^(?:사업자(?:등록)?(?:번호|No\.?)?|사업자등록증번호|등록번호|사업자등록No\.?)\s*[:：]?\s*(\d{3}[\s-]*\d{2}[\s-]*\d{5})(?!\d)/i;
+
+function slipMerchant(lines: string[]) {
+  const choices = new Map<string, number>();
+  let header = true;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const labeled = shopLabel.test(raw);
+    if (!labeled && /상품명|품명|단가|수량|공급가액|합계|승인금액|결제금액/.test(raw.replace(/\s/g, ""))) header = false;
+    if (!labeled && (!header || i > 8)) continue;
+    const name = (raw.replace(shopLabel, "").trim() || (labeled ? lines[i + 1] : "") || "")
+      .split(metadata)[0].replace(/^[*|#\s]+|[*|#\s]+$/g, "").trim();
+    const key = name.replace(/\s/g, "");
+    if (!isMerchantCandidate(name) || key.length > 38 || boilerplate.test(key) || address.test(name) || /(?:특별자치시|광역시|특별시|특별자치도|[가-힣]{2,}시[가-힣]{1,}구|[가-힣]로\d+번길)/.test(key)
+      || /[:：=]|[₩￦]|\d원$|^\d+[-./]\d|^\W*가맹점번호|^\d{4,}/.test(key)
+      || /^(?:상호명?|가맹점명?|사업장|판매자|일반|정상|매장|대표|공급자|공급받는자|신규|재인쇄|도소매|서비스|제조업|승인)$/i.test(key)) continue;
+    if (!labeled && /[0-9]{3,}|[!%?]|(?:^|\s)(?:도매|소매|제조|업종|업태)/.test(name)) continue;
+    const nearby = lines.slice(i, i + 3).some(v => /사업자|대표자|전화|TEL|0\d{1,2}-\d{3,4}-\d{4}|\d{3}-\d{2}-\d{5}/i.test(v));
+    if (!labeled && !business.test(key) && !(nearby && key.length >= 2 && name.split(/\s+/).length <= 2)) continue;
+    const rank = labeled ? 4 : business.test(key) && nearby ? 3 : business.test(key) ? 2 : 1;
+    choices.set(name, Math.max(rank, choices.get(name) || 0));
+  }
+  const sorted = [...choices].sort((a,b) => b[1] - a[1]);
+  if (!sorted.length || sorted[0][1] === sorted[1]?.[1]) return;
+  return { name: sorted[0][0], confidence: sorted[0][1] >= 3 ? 0.96 : 0.75 };
+}
+
+export function parseCardSlip(input: unknown): ReceiptOcrResult {
+  const lines = toLines(extractOcrText(input)).map(l => l.text);
+  const result = parseReceiptOcr(input);
+  const shop = slipMerchant(lines);
+  const confidence = result.confidence || {};
+  delete result.merchant;
+  delete confidence.merchant;
+  if (shop) {
+    result.merchant = shop.name;
+    confidence.merchant = shop.confidence;
+  }
+  const ids = new Set<string>();
+  const paid = new Set<number>();
+  const dates = new Set<string>();
+  const cleanDates: string[] = [];
+  let cancelled = false;
+  lines.forEach((line, i) => {
+    const key = line.replace(/\s/g, "");
+    const next = lines[i + 1] || "";
+    const id = key.match(idPattern)?.[1] || key.match(/^(\d{3}-\d{2}-\d{5})$/)?.[1]
+      || (/^사업자(?:등록)?번호[:：]?$/.test(key) ? next.match(/^(\d{3}-?\d{2}-?\d{5})$/)?.[1] : undefined);
+    if (id) ids.add(id.replace(/\D/g, ""));
+    if (/^(?:카드)?(?:승인취소|취소전표|결제취소|취소금액|취소승인)|취소영수증/.test(key)) cancelled = true;
+    if (!/유효기간|만료|재출력|출력일|발행일|승인번호|카드번호|사업자|가맹점번호|적립기간|행사기간|주문번호|전표번호|쿠폰/.test(key)) {
+      cleanDates.push(line);
+      if (/거래일|승인일|결제일|구매일|판매일|거래시각|승인시각/.test(key)) {
+        const matches = dateMatches({ text: key, index: i });
+        for (const match of matches.length ? matches : dateMatches({ text: next, index: i + 1 })) dates.add(match.value);
+      }
+    }
+    const amount = normalizeAmountLabelText(line).match(/^(?:\[?(?:신용|체크)?카드\]?)?(?:최종결제금액|총결제금액|실결제금액|승인금액|결제금액|결제액|승인액|카드결제|신용카드|체크카드)\s*[:：]?\s*(.*)$/);
+    if (!amount) return;
+    if (!amount[1] && /^(?:19|20)\d{6}$/.test(next)) return;
+    const token = (amount[1] || next).trim().match(/^[₩￦]?\s*(\d{1,3}(?:[, .]\d{3})+|\d{2,9})\s*원?(?:\s*일시불)?$/);
+    if (token) {
+      const value = Number(token[1].replace(/\D/g, ""));
+      if (value > 0 && value < 1e9) paid.add(value);
+    }
+  });
+  if (result.businessId) ids.add(result.businessId);
+  if (ids.size === 1) result.businessId = [...ids][0];
+  else delete result.businessId;
+  const date = parseDate(toLines(cleanDates.join("\n")));
+  if (dates.size === 1 || (!dates.size && date)) {
+    result.date = [...dates][0] || date?.value;
+    confidence.date = dates.size ? 0.96 : date?.confidence;
+  } else {
+    delete result.date;
+    delete confidence.date;
+  }
+  if (cancelled || paid.size > 1 || (!paid.size && (confidence.totalAmount || 0) < 0.9)) {
+    delete result.totalAmount;
+    delete confidence.totalAmount;
+  } else if (paid.size) {
+    result.totalAmount = [...paid][0];
+    confidence.totalAmount = 0.98;
+  }
+  return result;
+}
