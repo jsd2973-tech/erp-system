@@ -1,3 +1,4 @@
+import { merchantHistory } from "./merchantHistory";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from "react";
 import type { CardReceiptUploadTools, createCardService } from "./cardService";
 import { buildCardNumberMap, CARD_DRAFT_KEY, createEmptyCardForm, getCardOcrFeedback, mergeCardOcrForm, normalizeCardUse } from "./cardModel";
@@ -152,14 +153,18 @@ export const useCardModule = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cardForm, editingCardUseId, cardDraftReady]);
 
-  const applyCardOcrResult = (result: Awaited<ReturnType<typeof requestCardReceiptOcr>>) => {
+  const history = useMemo(() => merchantHistory(records), [records]);
+  const applyCardOcrResult = (input: Awaited<ReturnType<typeof requestCardReceiptOcr>>) => {
     const current = cardFormRef.current;
     const touched = cardInputTouchedRef.current;
+    const merchant = history.resolve(input.merchant || "", input.businessId);
+    const result = merchant ? { ...input, merchant } : input;
+    const suggestion = !current.place && !touched.place && !input.businessId ? history.suggest(merchant) : undefined;
     const feedback = getCardOcrFeedback(result, current, touched, todayKey());
 
     setCardForm((previous) => mergeCardOcrForm(previous, result, cardInputTouchedRef.current, todayKey()));
     setCardOcrState(feedback.state);
-    setCardOcrMessage(feedback.message);
+    setCardOcrMessage(suggestion ? feedback.message + " 기존 사용처 후보 「" + suggestion + "」를 확인해 주세요." : feedback.message);
   };
 
   const analyzeCardReceipt = async (file: File) => {
@@ -316,13 +321,13 @@ export const useCardModule = ({
     .filter((cardUse) => (!cardSearch.from || (cardUse.date || "") >= cardSearch.from)
       && (!cardSearch.to || (cardUse.date || "") <= cardSearch.to)
       && (!cardSearch.user_name || (cardUse.user_name || "").includes(cardSearch.user_name))
-      && (!cardSearch.place || (cardUse.place || "").includes(cardSearch.place)))
+      && (!cardSearch.place || (cardUse.place || "").includes(cardSearch.place) || history.resolve(cardUse.place).includes(cardSearch.place)))
     .sort((a, b) => {
       const dateCompare = String(b.date || "").localeCompare(String(a.date || ""));
       if (dateCompare !== 0) return dateCompare;
       return String(b.id || "").localeCompare(String(a.id || ""));
     })
-    .map((cardUse) => ({ ...cardUse, managementNo: cardNumberMap.get(cardUse.id) || "" })), [records, cardSearch, cardNumberMap]);
+    .map((cardUse) => ({ ...cardUse, place: history.resolve(cardUse.place), managementNo: cardNumberMap.get(cardUse.id) || "" })), [records, cardSearch, cardNumberMap, history]);
 
   const entry = {
     cardForm,
@@ -360,7 +365,7 @@ export const useCardModule = ({
     search: cardSearch,
     setSearch: setCardSearch,
     isAdmin,
-    onEdit: editCardUse,
+    onEdit: (row: CardUse) => editCardUse(records.find((item) => item.id === row.id) || row),
     onDelete: deleteCardUse,
   };
 

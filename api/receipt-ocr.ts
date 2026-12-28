@@ -228,6 +228,7 @@ export default {
       return json({
         date: result.date,
         merchant: result.merchant,
+        businessId: result.businessId,
         totalAmount: result.totalAmount,
         confidence: result.confidence,
         fields: fieldsFromResult(result),

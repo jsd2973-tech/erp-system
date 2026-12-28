@@ -90,3 +90,7 @@
 | `docs/erp-shared-handover` | Antigravity · Codex | 문서 작성 및 교차 검수 완료 | `AGENTS.md`, `README.md`, `docs/*.md` | 문서 전용, 코드·DB 무변경 |
 
 > 새 작업을 시작하는 AI는 작업 시작 시 이 표에 자신의 브랜치·담당·수정 예정 파일을 기록하고, PR 병합 완료 시 정리합니다.
+
+## 2026-12-28 · feat/card-merchant-history
+
+카드 OCR 작업 브랜치에서 검토 중. 운영 원본은 보존한다. 다음 작업은 전체 CI, 독립 검토, 승인 후 배포 및 실제 영수증 확인이다.

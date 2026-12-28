@@ -1,0 +1,64 @@
+type Row = { place: string };
+const compact = (s: string) => s.replace(/\s+/g, "").toLowerCase();
+const suffix = /\s*\(([\d /-]{10,18})\)\s*$/;
+const products = /[\s,·]+볼트[\s,·]+페인트[\s,·]+[철칠]물[.\s]*$/;
+
+function split(raw: string) {
+  const value = (raw || "").trim();
+  const match = value.match(suffix);
+  const name = value.replace(suffix, "").replace(products, "").trim();
+  return { name, key: compact(name), id: match?.[1].replace(/\D/g, ""), decorated: value !== name };
+}
+
+export function merchantHistory(rows: readonly Row[]) {
+  const counts = new Map<string, number>();
+  const labels = new Map<string, string>();
+  const numbers = new Map<string, Set<string>>();
+  const owners = new Map<string, Set<string>>();
+  const pairs = new Map<string, number>();
+  for (const row of rows) {
+    const { key, name, id, decorated } = split(row.place);
+    if (!decorated && key.length >= 3) {
+      counts.set(name, (counts.get(name) || 0) + 1);
+      if ((counts.get(name) || 0) > (counts.get(labels.get(key) || "") || 0)) labels.set(key, name);
+    }
+    if (id?.length === 10) {
+      const pair = key + ":" + id;
+      pairs.set(pair, (pairs.get(pair) || 0) + 1);
+      owners.set(id, (owners.get(id) || new Set<string>()).add(key));
+      if (pairs.get(pair) === 2) numbers.set(key, (numbers.get(key) || new Set<string>()).add(id));
+    }
+  }
+
+  const resolve = (raw: string, businessId?: string) => {
+    if (!raw && !businessId) return "";
+    const { key, id, decorated } = split(raw || "");
+    const byId = businessId ? owners.get(businessId) : undefined;
+    const owner = byId?.size === 1 ? [...byId][0] : undefined;
+    // 번호가 확실하고 상호 뒤에 품목 목록이 붙은 경우만 접미사를 제거한다.
+    const listed = owner && key.startsWith(owner) && /^[,·][가-힣]+(?:[,·][가-힣]+)+$/.test(key.slice(owner.length));
+    const target = owner && (!key || listed) ? owner : key;
+    const label = labels.get(target);
+    const known = numbers.get(target);
+    if (businessId && id && businessId !== id) return raw;
+    const number = businessId || id;
+    if (number && (!known?.has(number) || owners.get(number)?.size !== 1)) return raw;
+    if (!label || (counts.get(label) || 0) < 2 || (known && known.size > 1)) return raw;
+    if (decorated && !number && !known) return raw;
+    return label;
+  };
+
+  const suggest = (raw: string) => {
+    const key = compact(raw);
+    if (key.length < 4 || labels.has(key)) return;
+    let candidate: string | undefined;
+    for (const [other, label] of labels) {
+      if (other.length !== key.length || (counts.get(label) || 0) < 3) continue;
+      if (key.split("").filter((c, i) => c !== other[i]).length !== 1) continue;
+      if (candidate) return;
+      candidate = label;
+    }
+    return candidate;
+  };
+  return { resolve, suggest };
+}
