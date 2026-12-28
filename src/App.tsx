@@ -4905,6 +4905,7 @@ const purchasePriceHistoryMap = useMemo(
   };
 
   const cardModule = useCardModule({
+    vendors,
     records: cardUses,
     setRecords: setCardUses,
     menuTab,

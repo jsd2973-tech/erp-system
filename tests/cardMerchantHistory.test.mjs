@@ -55,3 +55,20 @@ test("수기 입력 보존 및 날짜와 금액 인식", () => {
   assert.equal(merged.amount, "12000");
   assert.equal(merged.date, "2026-12-28");
 });
+
+const { vendorMatch } = await load("merchantHistory");
+const vendors = [{ name: "(주)예시상사", code: "000-00-00000" }];
+test("등록 거래처의 법인 표기와 띄어쓰기 통일", () => {
+  assert.equal(vendorMatch(vendors, "예시 상사").label, vendors[0].name);
+  assert.equal(vendorMatch(vendors, "예시상사 주식회사").label, vendors[0].name);
+});
+test("번호 일치 시 누락 및 오인식 상호 복구", () => {
+  assert.equal(vendorMatch(vendors, "", "0000000000").label, vendors[0].name);
+  assert.equal(vendorMatch(vendors, "예씨상사", "0000000000").label, vendors[0].name);
+});
+test("번호 충돌, 지점, 중복 등록은 확인 필요", () => {
+  assert.ok(vendorMatch(vendors, "예시상사", "0000000001").conflict);
+  assert.ok(vendorMatch(vendors, "예시상사 본점", "0000000000").conflict);
+  assert.ok(vendorMatch([...vendors, ...vendors], "", "0000000000").conflict);
+  assert.equal(vendorMatch(vendors, "예씨상사").label, undefined);
+});
