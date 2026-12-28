@@ -48,3 +48,7 @@
 | **KI-18** | ESLint 기술 부채 | 전역 (`src/App.tsx`, `src/supabaseClient.ts`, `supabase/functions/dispatch-push/index.ts` 등) | 기존 레거시 ESLint **179 errors, 10 warnings** (`@typescript-eslint/no-explicit-any`, `react-hooks/refs`, `set-state-in-effect`, `exhaustive-deps` 등) 점진적 해소 |
 | **KI-19** | 보안 개선 후보 | `src/authLogin.ts` | 기사 이름–계정 매핑이 프론트엔드 번들에 포함되어 있어 서버 측 조회 이전 검토 |
 | **KI-20** | 추가 기능 후보 | 유류·배차·구매·정비 | 유류 OCR/수동 VAT 토글 UI, 입찰공고 즐겨찾기/알림, 백업 스케줄 알림, 핵심 모듈별 대시보드 리포트 고도화 |
+
+## 2026-12-28 · feat/card-merchant-history
+
+사용처 보정은 현재 읽어 온 카드 내역에 의존한다. 번호가 다르거나 모호하면 원문을 유지한다. 별도 별칭 DB는 없다.

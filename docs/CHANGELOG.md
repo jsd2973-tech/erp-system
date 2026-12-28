@@ -62,3 +62,7 @@
   - E2E / 로컬 PG16: 실행 결과 또는 미실행 사유 명시
 - **운영 배포 / DB 적용 여부**: 미배포 / 배포 완료 (YYYY-MM-DD)
 ```
+
+## 2026-12-28 · feat/card-merchant-history
+
+Codex 자체 검토 · 기준 d0388a5. 카드 merchantHistory, receiptOcr, useCardModule, CardScreens 및 api/receipt-ocr에서 사용처 표기 분산을 줄였다. tests/cardMerchantHistory.test.mjs 7건 통과, 카드 모듈과 OCR API 격리 타입 검사 통과. 전체 체크아웃 인증 제한으로 전체 단위 테스트, 빌드, E2E, 린트 미실행. 운영 미배포.

@@ -1,3 +1,4 @@
+import { merchantHistory } from "./merchantHistory";
 import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { Pencil, Trash2 } from "lucide-react";
 import type { CardSearch, CardUse } from "./cardTypes";
@@ -103,7 +104,8 @@ export function CardUseStats({ cardUses, ui }: { cardUses: CardUse[]; ui: CardMo
   const [place, setPlace] = useState("");
 
   const filtered = useMemo(() => {
-    return cardUses.filter((cardUse) => {
+    const history = merchantHistory(cardUses);
+    return cardUses.map((row) => ({ ...row, place: history.resolve(row.place) })).filter((cardUse) => {
       const date = cardUse.date || "";
       const okFrom = !from || date >= from;
       const okTo = !to || date <= to;

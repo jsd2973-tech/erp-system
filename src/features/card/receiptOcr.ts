@@ -1,6 +1,7 @@
 export type ReceiptOcrResult = {
   date?: string;
   merchant?: string;
+  businessId?: string;
   totalAmount?: number;
   confidence?: {
     date?: number;
@@ -270,10 +271,16 @@ export const parseReceiptOcr = (input: unknown): ReceiptOcrResult => {
   const lines = toLines(text);
   const date = parseDate(lines);
   const merchant = parseMerchant(lines);
+  const ids = new Set<string>();
+  for (const line of lines) {
+    const matches = line.text.matchAll(/(?:사업자\s*(?:등록)?\s*번호\s*[:：]?\s*|\()(\d{3}[\s-]*\d{2}[\s-]*\d{5})(?!\d)/g);
+    for (const match of matches) ids.add(match[1].replace(/\D/g, ""));
+  }
   const totalAmount = parseAmount(lines);
 
   return {
     ...(date ? { date: date.value } : {}),
+    ...(ids.size === 1 ? { businessId: [...ids][0] } : {}),
     ...(merchant ? { merchant: merchant.value } : {}),
     ...(totalAmount ? { totalAmount: totalAmount.value } : {}),
     confidence: {
