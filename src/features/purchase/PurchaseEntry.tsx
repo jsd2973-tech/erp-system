@@ -96,7 +96,7 @@ export type PurchaseEntryModel = {
 export type PurchaseHistoryUi = Pick<PurchaseEntryUi, "ScrollTable" | "money">;
 
 export const signedMoney = (value: number) => `${value > 0 ? "+" : ""}${Number(value || 0).toLocaleString("ko-KR")}원`;
-export const signedPercent = (value: number) => `${value > 0 ? "+" : ""}${Number(value.toFixed(2)).toString()}%`;
+export const signedPercent = (value: number) => `${value > 0 ? "+" : ""}${value.toFixed(1)}%`;
 
 export function PurchasePriceHistorySummary({
   ui,
@@ -159,7 +159,7 @@ export function PurchasePriceHistorySummary({
       {currentComparison && (
         <div className={`purchase-price-current-comparison ${currentDeltaTone}${Math.abs(currentComparison.deltaPercent) >= 10 ? " strong" : ""}`}>
           현재 입력단가 {money(currentComparison.current)}원
-          <b>{currentComparison.deltaAmount === 0 ? "최근단가와 동일" : `${signedMoney(currentComparison.deltaAmount)} (${signedPercent(currentComparison.deltaPercent)})`}</b>
+          <b>{currentComparison.deltaAmount === 0 ? "최근단가와 동일" : `${signedMoney(currentComparison.deltaAmount)} (${(currentComparison.deltaPercent > 0 ? "+" : "") + currentComparison.deltaPercent.toFixed(2) + "%"})`}</b>
           {difference !== null && difference !== 0 && (
             <b>최근가 기준 공급가액 {money(Math.abs(difference))}원 {difference > 0 ? "증가" : "절감"}</b>
           )}
