@@ -2,6 +2,7 @@ export type PurchasePriceHistoryInputRow = {
   id?: string;
   item?: string;
   spec?: string;
+  unit?: string;
   qty?: string | number | null;
   price?: string | number | null;
   supply?: string | number | null;
@@ -25,6 +26,7 @@ export type PurchasePriceHistoryEntry = {
   warehouse: string;
   item: string;
   spec: string;
+  unit?: string;
   qty: number;
   price: number;
   supply: number;
@@ -57,6 +59,7 @@ export type PurchasePriceHistory = {
 };
 
 export type PurchasePriceHistoryOptions = {
+  asOf?: string;
   excludePurchaseIds?: string[];
 };
 
@@ -73,10 +76,10 @@ export const normalizePurchasePriceText = (value: unknown) =>
     .replace(/\s+/g, " ")
     .toLocaleLowerCase("ko-KR");
 
-export const getPurchasePriceHistoryKey = (item: unknown, spec: unknown = "") => {
+export const getPurchasePriceHistoryKey = (item: unknown, spec: unknown = "", unit: unknown = "") => {
   const itemKey = normalizePurchasePriceText(item);
   const specKey = normalizePurchasePriceText(spec);
-  return `${itemKey}\u001f${specKey}`;
+  return `${itemKey}\u001f${specKey}` + (normalizePurchasePriceText(unit) ? "\u001f" + normalizePurchasePriceText(unit) : "");
 };
 
 const compareLatestFirst = (a: PurchasePriceHistoryEntry, b: PurchasePriceHistoryEntry) => {
@@ -110,6 +113,7 @@ export const buildPurchasePriceHistory = (
     if (!purchaseId || excludedIds.has(purchaseId)) return;
 
     const purchaseDate = String(purchase.date || "");
+    if (options.asOf && purchaseDate > options.asOf) return;
     const sortKey = String(purchase.created_at || purchase.id || "");
     (purchase.rows || []).forEach((row, rowIndex) => {
       const item = String(row.item || "").trim();
@@ -128,6 +132,7 @@ export const buildPurchasePriceHistory = (
         warehouse: String(purchase.warehouse || "").trim(),
         item,
         spec,
+        unit: row.unit?.trim(),
         qty,
         price: effectivePrice.price,
         supply: toNumber(row.supply),
@@ -136,7 +141,7 @@ export const buildPurchasePriceHistory = (
         sortKey,
       };
 
-      const key = getPurchasePriceHistoryKey(item, spec);
+      const key = getPurchasePriceHistoryKey(item, spec, row.unit);
       grouped.set(key, [...(grouped.get(key) || []), entry]);
     });
   });
@@ -222,3 +227,11 @@ export const comparePurchaseUnitPrice = (currentPrice: unknown, recentPrice: unk
     deltaPercent: (deltaAmount / recent) * 100,
   };
 };
+
+export function purchaseCostImpact(history: PurchasePriceHistory, currentPrice: unknown, quantity: unknown) {
+  const minimum = history.entries.find(entry => entry.price === history.minPrice);
+  const change = comparePurchaseUnitPrice(currentPrice, history.latest?.price);
+  const qty = toNumber(quantity);
+  const difference = change && qty > 0 ? change.deltaAmount * qty : null;
+  return { minimum, difference: difference === null ? null : Math.sign(difference) * Math.round(Math.abs(difference)) };
+}

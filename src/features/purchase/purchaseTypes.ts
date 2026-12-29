@@ -2,6 +2,7 @@ export type PurchaseRow = {
   id: string;
   item: string;
   spec: string;
+  unit?: string;
   qty: string | number;
   price: string | number;
   supply: number;

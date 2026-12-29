@@ -113,3 +113,15 @@ export function receiptNotice(result: ReceiptOcrResult, form: CardForm, touched:
   if (review.length) return (applied.length ? applied.join("·") + " 자동 입력. " : "") + review.join("·") + " 확인이 필요합니다.";
   return applied.length ? applied.join("·") + " 자동 입력 완료" : "기존에 입력한 날짜·상호명·금액은 유지했습니다.";
 }
+
+type DuplicateFields = Pick<CardUse, "id" | "date" | "amount" | "place">;
+
+export function matchingCardUses<T extends DuplicateFields>(
+  rows: readonly T[], draft: DuplicateFields, resolve: (place: string) => string = place => place,
+) {
+  const key = (place: string) => String(resolve(place || "") || "").normalize("NFKC")
+    .replace(/\s+/g, "").toLowerCase().replace(/^(?:\(주\)|주식회사)|(?:\(주\)|주식회사)$/g, "");
+  const target = key(draft.place);
+  return rows.filter(row => row.id !== draft.id && row.date === draft.date &&
+    Number(row.amount) === Number(draft.amount) && !!target && key(row.place) === target);
+}

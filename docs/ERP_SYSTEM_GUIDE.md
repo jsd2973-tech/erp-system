@@ -172,3 +172,7 @@ flowchart LR
 2. **새로고침 재시도 보호**: `App.tsx`의 `useEffect([authLoading, userEmail])`는 `reconcileRetrySessionUser`를 통해 초기 세션 로딩 중에는 `sessionStorage`를 지우지 않고, 동일 사용자 새로고침 시 요청 식별자를 보존합니다.
 3. **법인카드 삭제 시 최신 재조회**: 목록 지연 갱신으로 수정 전 값이 휴지통에 백업되는 것을 막기 위해 `useCardModule.ts`의 `deleteCardUse`는 삭제 직전 `service.getCardUse(id)`로 DB 최신 행을 읽습니다.
 4. **백업 복구와 첨부파일 복구의 분리**: DB 복구는 PostgreSQL 단일 트랜잭션(`restore_erp_backup_atomic`)이지만 Storage 업로드는 별개이므로, 부분 실패 시 UI의 **실패 파일 재시도** 기능을 사용해야 합니다.
+
+## 2026-12-29 · feat/purchase-cost-card-duplicate
+
+구매 입력에서 선택 품목 단위를 행에 보존하고 기준일까지 동일 품목·규격·단위의 최저 거래처와 최근가 기준 공급가액 차이를 표시한다. 단위 일치 기록이 없으면 과거 단위 미상 그룹을 표시한다. 카드 저장 시 같은 날·금액인 행의 사용처를 비교하고 자신은 제외한다.

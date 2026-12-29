@@ -78,3 +78,7 @@ Codex 자체 검토 · 기준 14105c9. src/App.tsx, useCardModule, merchantHisto
 ## 2026-12-29 · fix/card-ocr-vendor-evidence
 
 Codex 자체 검토 · 기준 fcfbb11. api/receipt-ocr, receiptOcr, merchantHistory, useCardModule, tests/cardSlip.test.mjs에서 매장 전화와 등록 정보 대조 및 직원명 차단. 카드 테스트 25건 및 격리 타입 검사 통과. 전체 검사는 CI 대기. 전체 체크아웃 제한으로 로컬 린트 미실행. 운영 반영 전.
+
+## 2026-12-29 · feat/purchase-cost-card-duplicate
+
+Codex 자체 검토 · 기준 97dd36a. App.tsx, purchaseTypes, purchasePriceHistory, PurchaseEntry, cardModel, cardService, useCardModule, purchaseCostCardDuplicate.test.mjs 변경. 구매단가 및 수량 차액, 카드 중복 경고 추가. 격리 단위 33건 및 타입 검사 통과. 전체 검사는 CI 대기. 부분 체크아웃으로 로컬 린트 미실행. 운영 배포 전.
