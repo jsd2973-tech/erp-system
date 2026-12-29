@@ -54,3 +54,34 @@ test("직접 입력한 세 항목은 모두 유지 안내", () => {
   const form = {place:"직접입력",date:"2026-01-01",amount:"100"};
   assert.equal(receiptNotice({merchant:"기타",date:"2026-02-01",totalAmount:200},form,{place:true,date:true,amount:true},"",false),"기존에 입력한 날짜·상호명·금액은 유지했습니다.");
 });
+
+const { resolveSlipVendor } = await load("merchantHistory");
+const store = { name: "예시공구", code: "000-00-00000", phone: "02-000-0000" };
+const matchSlip = (text, stores = [store]) => resolveSlipVendor(stores, parse(text), ["홍길동"]);
+test("상호 뒤 품목과 괄호 번호를 분리하고 업종 제외", () => {
+  const result = parse("영 수 증\n예시공구 볼트 페인트 철물 (000-00-00000)\n도.소매 공구 기계 열쇠\n전화 02-000-0000\n일자: 2026-09-01\n승인금액 14,000원");
+  assert.equal(result.merchant, store.name);
+  assert.equal(result.businessId, "0000000000");
+  assert.equal(result.shopPhone, "020000000");
+  assert.equal(result.totalAmount, 14000);
+});
+test("이름과 전화가 일치할 때만 미등록 번호 한 자리 오인식 보정", () => {
+  const text = "예시공구 볼트 페인트 철물 (000-00-00001)";
+  assert.equal(matchSlip(text + "\n전화 02-000-0000").label, store.name);
+  assert.ok(matchSlip(text).conflict);
+  assert.ok(matchSlip(text + "\n전화 02-000-0000",[store,{name:"다른상사",code:"0000000001"}]).conflict);
+});
+test("직원 이름으로 인식한 경우 사업자번호 없이는 보류", () => {
+  assert.ok(matchSlip("상호: 홍 길 동").conflict);
+  assert.equal(matchSlip("상호: 홍길동\n사업자번호: 000-00-00000").label, store.name);
+  assert.equal(parse("담당 홍길동\n전화 02-000-0000").merchant, undefined);
+});
+test("번호가 없는 전표의 오타와 지점 충돌 구분", () => {
+  assert.equal(matchSlip("상호: 예씨공구\nTEL:02-000-0000").label, store.name);
+  assert.ok(matchSlip("상호: 예시공구 세종점\nTEL:02-000-0000").conflict);
+  assert.equal(matchSlip("전화 02-000-0000",[store,{...store,name:"예시공구 본점"}]).label, undefined);
+});
+test("상담센터 번호와 복수 사업자번호는 자동 연결하지 않음", () => {
+  assert.equal(parse("고객센터 TEL 02-000-0000").shopPhone, undefined);
+  assert.ok(matchSlip("사업자번호 000-00-00000\n사업자번호 001-00-00000\n전화 02-000-0000").conflict);
+});

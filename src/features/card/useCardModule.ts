@@ -1,4 +1,4 @@
-import { merchantHistory, vendorMatch, correctedShop, correctionKey } from "./merchantHistory";
+import { merchantHistory, resolveSlipVendor, correctedShop, correctionKey } from "./merchantHistory";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from "react";
 import type { CardReceiptUploadTools, createCardService } from "./cardService";
 import { buildCardNumberMap, CARD_DRAFT_KEY, createEmptyCardForm, clearReceiptFields, receiptNotice, mergeCardOcrForm, normalizeCardUse } from "./cardModel";
@@ -24,7 +24,7 @@ type CardTrashRecord = {
 
 export type UseCardModuleOptions = {
   records: CardUse[];
-  vendors: { name: string; code: string }[];
+  vendors: { name: string; code: string; phone?: string }[];
   setRecords: Dispatch<SetStateAction<CardUse[]>>;
   menuTab: string;
   setMenuTab: Dispatch<SetStateAction<string>>;
@@ -161,9 +161,12 @@ export const useCardModule = ({
   const applyCardOcrResult = (input: Awaited<ReturnType<typeof requestCardReceiptOcr>>) => {
     const current = cardFormRef.current;
     const touched = cardInputTouchedRef.current;
-    const match = vendorMatch(vendors, input.merchant || "", input.businessId);
+    const staff = [current.user_name, ...records.map(row => row.user_name)];
+    const match = resolveSlipVendor(vendors, input, staff);
     const corrected = correctedShop(scan.current.key, records, input.merchant || "");
-    const merchant = match.conflict ? "" : match.label || corrected || history.resolve(input.merchant || "", input.businessId);
+    const candidate = match.label || corrected || history.resolve(input.merchant || "", input.businessId);
+    const isStaff = staff.some(person => person && person.replace(/\s/g, "") === candidate.replace(/\s/g, ""));
+    const merchant = match.conflict || isStaff ? "" : candidate;
     const result = { ...input, merchant: merchant || undefined };
     const suggestion = !current.place && !touched.place && !input.businessId ? history.suggest(merchant) : undefined;
     const known = !!match.label || !!corrected || records.some(row => row.place === merchant);
