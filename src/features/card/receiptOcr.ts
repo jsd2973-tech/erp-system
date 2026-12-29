@@ -2,6 +2,8 @@ export type ReceiptOcrResult = {
   date?: string;
   merchant?: string;
   businessId?: string;
+  shopPhone?: string;
+  conflictingIds?: boolean;
   totalAmount?: number;
   confidence?: {
     date?: number;
@@ -308,8 +310,12 @@ function slipMerchant(lines: string[]) {
     if (!labeled && /상품명|품명|단가|수량|공급가액|합계|승인금액|결제금액/.test(raw.replace(/\s/g, ""))) header = false;
     if (!labeled && (!header || i > 8)) continue;
     const name = (raw.replace(shopLabel, "").trim() || (labeled ? lines[i + 1] : "") || "")
-      .split(metadata)[0].replace(/^[*|#\s]+|[*|#\s]+$/g, "").trim();
+      .split(metadata)[0]
+      .replace(/\s*[(（]\s*\d{3}[\s./-]*\d{2}[\s./-]*\d{5}\s*[)）]\s*$/, "")
+      .replace(/[\s,·]+볼트[\s,·]+페인트[\s,·]+[철칠]물[.\s]*$/, "")
+      .replace(/^[*|#\s]+|[*|#\s]+$/g, "").trim();
     const key = name.replace(/\s/g, "");
+    if (/^(?:담당|판매원|직원|계산원|고객명|구매자|결제자|사용자|성명|사원|도[.·,]?소매|업태|종목|업종)/.test(key)) continue;
     if (!isMerchantCandidate(name) || key.length > 38 || boilerplate.test(key) || address.test(name) || /(?:특별자치시|광역시|특별시|특별자치도|[가-힣]{2,}시[가-힣]{1,}구|[가-힣]로\d+번길)/.test(key)
       || /[:：=]|[₩￦]|\d원$|^\d+[-./]\d|^\W*가맹점번호|^\d{4,}/.test(key)
       || /^(?:상호명?|가맹점명?|사업장|판매자|일반|정상|매장|대표|공급자|공급받는자|신규|재인쇄|도소매|서비스|제조업|승인)$/i.test(key)) continue;
@@ -336,6 +342,7 @@ export function parseCardSlip(input: unknown): ReceiptOcrResult {
     confidence.merchant = shop.confidence;
   }
   const ids = new Set<string>();
+  const phones = new Set<string>();
   const paid = new Set<number>();
   const dates = new Set<string>();
   const cleanDates: string[] = [];
@@ -345,6 +352,14 @@ export function parseCardSlip(input: unknown): ReceiptOcrResult {
     const next = lines[i + 1] || "";
     const id = key.match(idPattern)?.[1] || key.match(/^(\d{3}-\d{2}-\d{5})$/)?.[1]
       || (/^사업자(?:등록)?번호[:：]?$/.test(key) ? next.match(/^(\d{3}-?\d{2}-?\d{5})$/)?.[1] : undefined);
+    // A shop may print its registration number beside the name with no label.
+    const headerNumber = i < 10 && !/카드|전화|TEL|승인|팩스|FAX/i.test(key)
+      ? line.match(/(?:^|[\s(（])(\d{3}[- ./]+\d{2}[- ./]+\d{5})[)）]?\s*$/)?.[1] : undefined;
+    if (headerNumber) ids.add(headerNumber.replace(/\D/g, ""));
+    if (i < 14 && !/고객센터|고객상담|카드사|고객전화|회원전화|담당자/.test(key)) {
+      const phone = key.match(/(?:전화(?:번호)?|TEL|대표번호)[:：.]*(0(?:2|[3-6]\d|70))[-.)]?(\d{3,4})[-.]?(\d{4})(?!\d)/i);
+      if (phone) phones.add(phone.slice(1).join(""));
+    }
     if (id) ids.add(id.replace(/\D/g, ""));
     if (/^(?:카드)?(?:승인취소|취소전표|결제취소|취소금액|취소승인)|취소영수증/.test(key)) cancelled = true;
     if (!/유효기간|만료|재출력|출력일|발행일|승인번호|카드번호|사업자|가맹점번호|적립기간|행사기간|주문번호|전표번호|쿠폰/.test(key)) {
@@ -363,7 +378,9 @@ export function parseCardSlip(input: unknown): ReceiptOcrResult {
       if (value > 0 && value < 1e9) paid.add(value);
     }
   });
+  if (phones.size === 1) result.shopPhone = [...phones][0];
   if (result.businessId) ids.add(result.businessId);
+  if (ids.size > 1) result.conflictingIds = true;
   if (ids.size === 1) result.businessId = [...ids][0];
   else delete result.businessId;
   const date = parseDate(toLines(cleanDates.join("\n")));

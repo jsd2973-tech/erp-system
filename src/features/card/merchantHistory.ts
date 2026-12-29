@@ -87,7 +87,7 @@ export function correctedShop(key: string, rows: readonly (Row & { id: string })
   return "";
 }
 
-type MerchantVendor = { name: string; code: string };
+type MerchantVendor = { name: string; code: string; phone?: string };
 const legalName = (name: string) => compact(name).replace(/^(?:㈜|\(주\)|주식회사)|(?:㈜|\(주\)|주식회사)$/g, "");
 
 export function vendorMatch(vendors: readonly MerchantVendor[], raw: string, businessId?: string) {
@@ -109,4 +109,40 @@ export function vendorMatch(vendors: readonly MerchantVendor[], raw: string, bus
   const typo = key.length >= 4 && key.length === target.length &&
     [...key].filter((c, i) => c !== target[i]).length === 1;
   return typo ? { label: vendor.name } : { conflict: true };
+}
+
+// A phone match never overrides a branch, a competing vendor or a conflicting registration.
+export function resolveSlipVendor(
+  vendors: readonly MerchantVendor[],
+  input: { merchant?: string; businessId?: string; shopPhone?: string; conflictingIds?: boolean },
+  staff: readonly string[],
+): { label?: string; conflict?: boolean } {
+  if (input.conflictingIds) return { conflict: true };
+  const raw = input.merchant || "";
+  const key = legalName(split(raw).name);
+  const employee = !!key && staff.some(person => person && compact(person) === key);
+  const primary = vendorMatch(vendors, employee ? "" : raw, input.businessId);
+  const phone = input.shopPhone;
+  const matches = phone && /^0(?:2|[3-6]\d|70)\d{7,8}$/.test(phone)
+    ? vendors.filter(v => v.name && (v.phone || "").replace(/\D/g, "") === phone) : [];
+  const unique = matches.length === 1 ? matches[0] : undefined;
+  if (primary.label && unique && primary.label !== unique.name) return { conflict: true };
+  if (employee && !primary.label) return { conflict: true };
+  if (primary.label || !unique) return primary;
+  if (input.businessId && vendors.filter(v => (v.code || "").replace(/[-\s]/g, "") === input.businessId).length > 1) return { conflict: true };
+  const target = legalName(unique.name);
+  const code = (unique.code || "").replace(/[-\s]/g, "");
+  if (input.businessId) {
+    // Require exact shop and phone plus a single OCR digit error on an unassigned number.
+    if (key === target && key.length >= 3 && /^\d{10}$/.test(code) &&
+        /^\d{10}$/.test(input.businessId) &&
+        !vendors.some(v => (v.code || "").replace(/[-\s]/g, "") === input.businessId) &&
+        [...code].filter((c,i) => c !== input.businessId?.[i]).length === 1) return { label: unique.name };
+    return { conflict: true };
+  }
+  if (!key || key === target) return { label: unique.name };
+  if (key.length >= 4 && key.length === target.length &&
+      !/(점|지사|센터|영업소)$/.test(key) && !/(점|지사|센터|영업소)$/.test(target) &&
+      [...key].filter((c,i) => c !== target[i]).length === 1) return { label: unique.name };
+  return { conflict: true };
 }

@@ -74,3 +74,7 @@ Codex 자체 검토 · 기준 508a1b1. api/receipt-ocr, receiptOcr, useCardModul
 ## 2026-12-28 · feat/card-vendor-match
 
 Codex 자체 검토 · 기준 14105c9. src/App.tsx, useCardModule, merchantHistory, cardMerchantHistory.test.mjs에서 카드 OCR과 거래처를 연결했다. 기존 카드 사용처 36건 정리 및 202행 타 필드 불변 검증. 카드 테스트 20건 및 격리 타입 검사 통과. 전체 검사는 CI 대기, 로컬 전체 체크아웃 제한으로 린트 미실행. 운영 코드 배포 전.
+
+## 2026-12-29 · fix/card-ocr-vendor-evidence
+
+Codex 자체 검토 · 기준 fcfbb11. api/receipt-ocr, receiptOcr, merchantHistory, useCardModule, tests/cardSlip.test.mjs에서 매장 전화와 등록 정보 대조 및 직원명 차단. 카드 테스트 25건 및 격리 타입 검사 통과. 전체 검사는 CI 대기. 전체 체크아웃 제한으로 로컬 린트 미실행. 운영 반영 전.

@@ -229,6 +229,8 @@ export default {
         date: result.date,
         merchant: result.merchant,
         businessId: result.businessId,
+        shopPhone: result.shopPhone,
+        conflictingIds: result.conflictingIds,
         totalAmount: result.totalAmount,
         confidence: result.confidence,
         fields: fieldsFromResult(result),
