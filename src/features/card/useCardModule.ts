@@ -1,7 +1,7 @@
 import { merchantHistory, resolveSlipVendor, correctedShop, correctionKey } from "./merchantHistory";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from "react";
 import type { CardReceiptUploadTools, createCardService } from "./cardService";
-import { buildCardNumberMap, CARD_DRAFT_KEY, createEmptyCardForm, clearReceiptFields, receiptNotice, mergeCardOcrForm, normalizeCardUse } from "./cardModel";
+import { matchingCardUses, buildCardNumberMap, CARD_DRAFT_KEY, createEmptyCardForm, clearReceiptFields, receiptNotice, mergeCardOcrForm, normalizeCardUse } from "./cardModel";
 import type { CardForm, CardOcrState, CardOcrTouchedFields, CardSearch, CardUse } from "./cardTypes";
 import { requestCardReceiptOcr } from "./cardOcr";
 
@@ -259,6 +259,22 @@ export const useCardModule = ({
         image_urls: cardForm.image_urls || (cardForm.image_url ? [cardForm.image_url] : []),
       });
 
+      const original = isEditing ? records.find(row => row.id === payload.id) : undefined;
+      if (!original || original.date !== payload.date || original.place !== payload.place ||
+          Number(original.amount) !== Number(payload.amount)) {
+        const { data, error: lookupError } = await service.findSameDayPayments(cardDate, Number(payload.amount));
+        const matches = matchingCardUses(lookupError ? records : data || [], payload, place => history.resolve(place));
+        if (matches.length || lookupError) {
+          const notice = [
+            matches.length ? "같은 날짜·사용처·금액으로 이미 " + matches.length + "건이 등록되어 있습니다." : "",
+            cardDate + " · " + payload.place + " · " + money(Number(payload.amount)) + "원",
+            matches[0]?.user_name ? "기존 담당자 " + matches[0].user_name : "",
+            lookupError ? "서버 조회 실패로 기기에 불러온 내역만 확인했습니다." : "",
+            "별도 결제라면 확인을 눌러 저장하세요. 취소하면 입력 내용이 유지됩니다.",
+          ].filter(Boolean).join("\n");
+          if (!window.confirm(notice)) return;
+        }
+      }
       const { error } = await service.saveCardUse(payload);
       if (error) return window.alert(`카드사용 저장 실패: ${error.message}`);
 

@@ -2375,11 +2375,13 @@ export default function App() {
     if (key === "item") {
       const exactMatches = items.filter((i) => i.name === value);
       const item = selectedItem || (exactMatches.length === 1 ? exactMatches[0] : undefined);
+      next[index].unit = item?.unit || undefined;
       if (item) {
         next[index].spec = item.spec || "";
         next[index].price = item.price || 0;
       }
     }
+    if (key === "spec") next[index].unit = undefined;
     if (["item", "qty", "price"].includes(key)) {
       const qty = Number(next[index].qty || 0);
       const price = Number(next[index].price || 0);
@@ -3917,14 +3919,15 @@ export default function App() {
 const purchasePriceHistoryMap = useMemo(
     () => buildPurchasePriceHistory(
       purchases,
-      editingPurchaseId ? { excludePurchaseIds: [editingPurchaseId] } : undefined,
+      { excludePurchaseIds: editingPurchaseId ? [editingPurchaseId] : [], asOf: purchaseHeader.date || getTodayKey() },
     ),
-    [purchases, editingPurchaseId]
+    [purchases, editingPurchaseId, purchaseHeader.date]
   );
 
   const getPurchasePriceHistoryForRow = (row: PurchaseRow) => {
     if (!String(row.item || "").trim()) return undefined;
-    return purchasePriceHistoryMap.get(getPurchasePriceHistoryKey(row.item, row.spec));
+    return purchasePriceHistoryMap.get(getPurchasePriceHistoryKey(row.item, row.spec, row.unit))
+      ?? purchasePriceHistoryMap.get(getPurchasePriceHistoryKey(row.item, row.spec));
   };
 
   const openMaintPurchaseLinkModal = (row: MaintItem, link?: MaintenancePurchaseLink) => {

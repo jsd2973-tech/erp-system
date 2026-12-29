@@ -2,6 +2,8 @@ import type { ComponentType, Dispatch, ReactNode, SetStateAction } from "react";
 import { Plus, RotateCcw, Save, Trash2, Upload, X } from "lucide-react";
 import {
   comparePurchaseUnitPrice,
+  purchaseCostImpact,
+  getPurchaseEffectiveUnitPrice,
   getPurchaseVendorPriceStat,
   normalizePurchasePriceText,
   type PurchasePriceHistory,
@@ -94,17 +96,19 @@ export type PurchaseEntryModel = {
 export type PurchaseHistoryUi = Pick<PurchaseEntryUi, "ScrollTable" | "money">;
 
 export const signedMoney = (value: number) => `${value > 0 ? "+" : ""}${Number(value || 0).toLocaleString("ko-KR")}원`;
-export const signedPercent = (value: number) => `${value > 0 ? "+" : ""}${value.toFixed(1)}%`;
+export const signedPercent = (value: number) => `${value > 0 ? "+" : ""}${Number(value.toFixed(2)).toString()}%`;
 
 export function PurchasePriceHistorySummary({
   ui,
   history,
   currentPrice,
+  quantity,
   selectedVendor,
   onOpen,
 }: {
   history?: PurchasePriceHistory;
   currentPrice: number;
+  quantity: string | number;
   selectedVendor: string;
   onOpen: () => void;
   ui: PurchaseHistoryUi;
@@ -114,6 +118,7 @@ export function PurchasePriceHistorySummary({
 
   const latest = history.latest;
   const previous = history.previous;
+  const { minimum, difference } = purchaseCostImpact(history, currentPrice, quantity);
   const currentComparison = comparePurchaseUnitPrice(currentPrice, latest.price);
   const vendorStat = getPurchaseVendorPriceStat(history, selectedVendor);
   const historyDeltaTone = history.deltaAmount === null || history.deltaAmount === 0
@@ -138,6 +143,13 @@ export function PurchasePriceHistorySummary({
           <small>{history.deltaPercent === null ? "비교할 이전 단가 없음" : signedPercent(history.deltaPercent)}</small>
         </div>
       </div>
+      {minimum && (
+        <div className="purchase-price-vendor-hint">
+          <b>이력 최저 {money(minimum.price)}원</b>
+          <span title={minimum.vendor}>{minimum.vendor || "거래처 미입력"} · {minimum.date || "일자 미입력"}</span>
+          <small>{latest.unit ? "단위 " + latest.unit : "단위 미확인 · 참고용"}</small>
+        </div>
+      )}
       {vendorStat && normalizePurchasePriceText(vendorStat.vendor) !== normalizePurchasePriceText(latest.vendor) && (
         <div className="purchase-price-vendor-hint">
           현재 거래처 최근단가 <b>{money(vendorStat.latest.price)}원</b>
@@ -148,6 +160,9 @@ export function PurchasePriceHistorySummary({
         <div className={`purchase-price-current-comparison ${currentDeltaTone}${Math.abs(currentComparison.deltaPercent) >= 10 ? " strong" : ""}`}>
           현재 입력단가 {money(currentComparison.current)}원
           <b>{currentComparison.deltaAmount === 0 ? "최근단가와 동일" : `${signedMoney(currentComparison.deltaAmount)} (${signedPercent(currentComparison.deltaPercent)})`}</b>
+          {difference !== null && difference !== 0 && (
+            <b>최근가 기준 공급가액 {money(Math.abs(difference))}원 {difference > 0 ? "증가" : "절감"}</b>
+          )}
           {Math.abs(currentComparison.deltaPercent) >= 10 && <small>최근 구매가 대비 10% 이상 차이</small>}
         </div>
       )}
@@ -323,7 +338,7 @@ export function PurchaseEntryView({ model, ui }: { model: PurchaseEntryModel; ui
   <PurchasePriceHistorySummary
                     ui={ui}
     history={priceHistory}
-    currentPrice={Number(r.price || 0)}
+    currentPrice={getPurchaseEffectiveUnitPrice(r).price} quantity={r.qty}
     selectedVendor={purchaseHeader.vendor}
     onOpen={() => { if (priceHistory) setPurchasePriceHistoryModal(priceHistory); }}
   />
@@ -363,7 +378,7 @@ export function PurchaseEntryView({ model, ui }: { model: PurchaseEntryModel; ui
                   <PurchasePriceHistorySummary
                     ui={ui}
                     history={priceHistory}
-                    currentPrice={Number(r.price || 0)}
+                    currentPrice={getPurchaseEffectiveUnitPrice(r).price} quantity={r.qty}
                     selectedVendor={purchaseHeader.vendor}
                     onOpen={() => { if (priceHistory) setPurchasePriceHistoryModal(priceHistory); }}
                   />

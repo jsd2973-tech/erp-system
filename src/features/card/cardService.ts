@@ -35,6 +35,9 @@ export const createCardService = (supabase: CardSupabaseClient) => ({
     return { data: allRows, error: null };
   },
 
+  findSameDayPayments: (date: string, amount: number) =>
+    supabase.from("card_uses").select("id,date,place,amount,user_name").eq("date", date).eq("amount", amount),
+
   saveCardUse: (cardUse: CardUse) =>
     supabase.from("card_uses").upsert(cardUse),
 
