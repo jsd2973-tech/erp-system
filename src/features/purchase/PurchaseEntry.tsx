@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { addVendorPick, type vendorPicks } from "./reorder";
 import type { ComponentType, Dispatch, ReactNode, SetStateAction } from "react";
 import { Plus, RotateCcw, Save, Trash2, Upload, X } from "lucide-react";
@@ -247,11 +248,53 @@ export function PurchasePriceHistoryModal({ ui, history, onClose }: { ui: Purcha
 }
 
 
+function PurchasePicker({ model, money }: { model: PurchaseEntryModel; money: PurchaseEntryUi["money"] }) {
+  const { recentOrders, suggestedPurchases, reorderPurchase, purchaseSaving, purchaseUploading, rows, setRows, emptyRow } = model;
+  const [view, setView] = useState<"orders" | "items">("orders");
+  const [collapsed, setCollapsed] = useState(false);
+  if (!recentOrders.length && !suggestedPurchases.length) return null;
+  const orders = !!recentOrders.length && (view === "orders" || !suggestedPurchases.length);
+  const busy = purchaseSaving || purchaseUploading;
+
+  return <section className="purchase-picker" aria-label="거래처 구매 이력">
+    <div className="pp-head">
+      {recentOrders.length > 0 && <button type="button" aria-pressed={orders}
+        onClick={() => { setView("orders"); setCollapsed(false); }}>최근 구매 <span>{recentOrders.length}</span></button>}
+      {suggestedPurchases.length > 0 && <button type="button" aria-pressed={!orders}
+        onClick={() => { setView("items"); setCollapsed(false); }}>자주 산 품목 <span>{suggestedPurchases.length}</span></button>}
+      <button type="button" className="pp-toggle" aria-expanded={!collapsed}
+        onClick={() => setCollapsed(!collapsed)}>{collapsed ? "펼치기" : "접기"}</button>
+    </div>
+    {!collapsed && (orders ? <div className="pp-orders">
+      {recentOrders.map(order => (
+        <div className="pp-order" key={order.id}>
+          <small>{order.date} · {order.warehouse}</small>
+          <b>{order.rows[0]?.item} {order.rows[0]?.spec}{order.rows.length > 1 ? " 외 " + (order.rows.length - 1) + "건" : ""}</b>
+          <div><strong>합계 {money(order.total)}원</strong>
+            <button type="button" disabled={busy} onClick={() => reorderPurchase(order)}>불러오기</button>
+          </div>
+        </div>
+      ))}
+    </div> : <div className="pp-items">
+      {suggestedPurchases.map(({ key, latest, count }) => {
+        const added = rows.some(r => r.item === latest.item && (r.spec || "") === latest.spec && (r.unit || "") === (latest.unit || ""));
+        return <button key={key} type="button" disabled={added || busy}
+          onClick={() => {
+            const blank = emptyRow();
+            setRows(prev => addVendorPick(prev, latest, blank));
+          }}>
+          <b>{latest.item} {latest.spec} {latest.unit}</b>
+          <strong>단가 {money(latest.price)}원</strong>
+          <small>{latest.date} · {count}회</small>
+          <span>{added ? "추가됨" : "＋ 추가"}</span>
+        </button>;
+      })}
+    </div>)}
+  </section>;
+}
+
 export function PurchaseEntryView({ model, ui }: { model: PurchaseEntryModel; ui: PurchaseEntryUi }) {
   const {
-    recentOrders,
-    reorderPurchase,
-    suggestedPurchases,
     menuTab,
     purchaseEntryPopupOpen,
     setPurchaseEntryPopupOpen,
@@ -303,41 +346,7 @@ export function PurchaseEntryView({ model, ui }: { model: PurchaseEntryModel; ui
               <SearchSelect testId="purchase-vendor" label="거래처" required value={purchaseHeader.vendor} options={vendorOptions} onChange={(v) => setPurchaseHeader({ ...purchaseHeader, vendor: v })} placeholder="거래처명 일부 입력" />
               <SearchSelect testId="purchase-warehouse" label="창고" required value={purchaseHeader.warehouse} options={warehouseNames} onChange={(v) => setPurchaseHeader({ ...purchaseHeader, warehouse: v })} placeholder="창고명 일부 입력" />
             </div>
-            {recentOrders.length > 0 && (
-              <section aria-label="최근 구매내역" style={{ marginBlock: 14 }}>
-                <strong>최근 구매내역</strong>
-                {recentOrders.map(order => (
-                  <div key={order.id} style={{ display: "flex", alignItems: "center", gap: 10, paddingBlock: 6, borderBottom: "1px solid #dce5ef" }}>
-                    <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
-                      <small style={{ display: "block", color: "#475569" }}>{order.date} · {order.warehouse} · {money(order.total)}원</small>
-                      <b>{order.rows[0]?.item} {order.rows[0]?.spec}{order.rows.length > 1 ? " 외 " + (order.rows.length - 1) + "건" : ""}</b>
-                    </div>
-                    <button type="button" disabled={purchaseSaving || purchaseUploading}
-                      style={{ width: "auto", flexShrink: 0, minHeight: 44, color: "#1d4ed8", background: "#eff6ff" }}
-                      onClick={() => reorderPurchase(order)}>불러오기</button>
-                  </div>
-                ))}
-              </section>
-            )}
-            {suggestedPurchases.length > 0 && (
-              <div style={{ marginBlock: 12 }}>
-                <strong>거래처 추천 품목</strong>
-                <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBlock: 8 }}>
-                  {suggestedPurchases.map(({ key, latest, count }) => {
-                    const added = rows.some(r => r.item === latest.item && (r.spec || "") === latest.spec && (r.unit || "") === (latest.unit || ""));
-                    return <button key={key} type="button" disabled={added || purchaseSaving}
-                      style={{ display: "grid", flexShrink: 0, textAlign: "left", gap: 4, padding: 10, whiteSpace: "normal", maxWidth: 240, overflowWrap: "anywhere" }}
-                      onClick={() => {
-                        const blank = emptyRow();
-                        setRows(prev => addVendorPick(prev, latest, blank));
-                      }}>
-                      <b>{added ? "추가됨" : "+"} {latest.item} {latest.spec} {latest.unit}</b>
-                      <span>최근 {money(latest.price)}원 · {latest.date} · {count}회</span>
-                    </button>;
-                  })}
-                </div>
-              </div>
-            )}
+            <PurchasePicker key={purchaseHeader.vendor} model={model} money={money} />
             <div className="table-wrap entry-desktop-table">
               <table>
                 <colgroup>
