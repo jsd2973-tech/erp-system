@@ -1,5 +1,9 @@
 # CHANGELOG.md — 태명산업개발 ERP 개발 및 운영 반영 이력
 
+### 2026-12-30 · feat/reorder-vendor-picks
+
+Codex · 0a8fc0e · App.tsx, PurchaseEntry, PurchaseScreens, reorder.ts 및 테스트. 반복 입력 감소를 위해 재구매 초안 및 거래처별 상위 5개 추천 추가. 로컬 신규 테스트 3건과 모듈 타입 검사 통과. 운영 미배포.
+
 ### 2026-12-29 · PR #127
 
 Codex · feat/mobile-entry-actions · 66f158d · src/styles/erpListDesign.css. 모바일 영수증 촬영을 위로 이동하고 세 등록 화면 하단에 저장·초기화를 배치. Chromium 예시 데이터 320/390/430px 배치 확인, 높이 420px 고정 해제 확인. 운영 미반영.
