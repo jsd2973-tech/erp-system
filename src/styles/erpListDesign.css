@@ -1034,3 +1034,76 @@
     position: static !important;
   }
 }
+
+/* Purchase entry: separate order totals from unit prices. */
+.app .card.purchase-entry-popup-card {
+  box-shadow: 0 0 0 100vmax rgb(15 23 42 / 43%), 0 24px 60px #10244a40 !important;
+}
+.app .purchase-entry-card .purchase-picker {
+  margin: 14px 0;
+  text-align: left;
+  container-type: inline-size;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.purchase-entry-card .purchase-picker .pp-head {display:flex; align-items:center; gap:6px; margin-bottom:8px}
+.app .purchase-entry-card .purchase-picker button {
+  display:flex !important; align-items:center; justify-content:center; gap:6px;
+  width:auto !important; min-width:0 !important; height:auto !important; min-height:38px !important;
+  padding:7px 12px !important; border-radius:9px !important; border:1px solid transparent !important;
+  font-size:14px !important; font-weight:700; background:transparent !important; color:#475569 !important;
+  box-shadow:none !important; white-space:normal !important;
+}
+.app .purchase-entry-card .purchase-picker button[aria-pressed=true],
+.app .purchase-entry-card .purchase-picker .pp-order button {
+  background:#1d4ed8 !important; color:white !important;
+}
+.app .purchase-entry-card .purchase-picker button:focus-visible {outline:3px solid #60a5fa; outline-offset:2px}
+.app .purchase-entry-card .purchase-picker button:hover:not(:disabled) {border-color:#4883ef !important}
+.purchase-picker .pp-toggle {margin-left:auto}
+.purchase-picker .pp-orders,.purchase-picker .pp-items {display:grid; gap:10px; grid-template-columns:repeat(3,minmax(0,1fr))}
+.purchase-picker .pp-items {grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr))}
+.app .purchase-entry-card .purchase-picker .pp-order,
+.app .purchase-entry-card .purchase-picker .pp-items button {
+  display:flex !important; flex-direction:column; align-items:stretch; gap:5px;
+  padding:12px 16px !important; border:1px solid #cbd9ec !important; background:white !important;
+  border-radius:12px !important; text-align:left !important; overflow-wrap:anywhere;
+}
+.purchase-picker .pp-order>div {display:flex; gap:6px; flex-wrap:wrap; align-items:center; justify-content:space-between; margin-top:auto}
+.app .purchase-picker :is(.pp-order,.pp-items) :is(b,small,strong) {text-align:left !important; line-height:1.45; font-size:16px !important; color:#132641 !important; font-weight:750}
+.app .purchase-picker :is(.pp-order,.pp-items) small {font-size:13px !important; color:#475569 !important; font-weight:500}
+.app .purchase-picker :is(.pp-order,.pp-items) strong {color:#164ec1 !important; font-size:17px !important}
+.purchase-picker .pp-items button span {color:#174eb6; margin-top:auto}
+@container (max-width: 820px) {
+  .purchase-picker .pp-orders,.purchase-picker .pp-items {grid-template-columns:1fr; gap:6px}
+  .app .purchase-entry-card .purchase-picker .pp-items button,
+  .app .purchase-entry-card .purchase-picker .pp-order {
+    display:grid !important; grid-template-columns:minmax(0,1fr) auto; align-items:center; padding:10px !important; gap:2px 8px;
+  }
+  .purchase-picker .pp-order>div {display:contents}
+  .purchase-picker .pp-order button,.purchase-picker .pp-items button span {grid-column:2; grid-row:1/4; margin:auto}
+  .app .purchase-entry-card .purchase-picker button {padding:6px 8px !important; font-size:13px !important; min-height:44px !important}
+  .purchase-picker .pp-head {gap:0 !important; flex-wrap:wrap}
+  .app .purchase-picker :is(.pp-order,.pp-items) :is(b,strong) {font-size:15px !important}
+}
+
+@container (min-width: 821px) {
+  .app .purchase-picker .pp-items button b { flex:1; }
+  .app .purchase-picker .pp-items button span { margin-top:4px; }
+}
+@container (max-width: 295px) {
+  .app .purchase-entry-card .purchase-picker .pp-head button {padding:6px 4px !important; gap:3px}
+}
+
+@media(max-width:900px) {
+  .app .card.purchase-entry-popup-card {
+    position:fixed !important;
+    inset: 44% auto auto 50% !important;
+    transform: translate(-50%, -50%) !important;
+    max-height: 82dvh !important;
+    width: 96vw !important;
+    min-height:0 !important;
+    margin:0 !important;
+    overflow-y:auto !important;
+  }
+}
