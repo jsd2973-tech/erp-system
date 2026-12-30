@@ -9,7 +9,7 @@ import {
   normalizePurchasePriceText,
   type PurchasePriceHistory,
 } from "./purchasePriceHistory";
-import type { PurchaseRow } from "./purchaseTypes";
+import type { Purchase, PurchaseRow } from "./purchaseTypes";
 
 export type PurchaseSelectOption = {
   id?: string;
@@ -65,6 +65,8 @@ export type PurchaseEntryUi = {
 };
 
 export type PurchaseEntryModel = {
+  recentOrders: Purchase[];
+  reorderPurchase: (source: Purchase) => void;
   suggestedPurchases: ReturnType<typeof vendorPicks>;
   menuTab: string;
   purchaseEntryPopupOpen: boolean;
@@ -247,6 +249,8 @@ export function PurchasePriceHistoryModal({ ui, history, onClose }: { ui: Purcha
 
 export function PurchaseEntryView({ model, ui }: { model: PurchaseEntryModel; ui: PurchaseEntryUi }) {
   const {
+    recentOrders,
+    reorderPurchase,
     suggestedPurchases,
     menuTab,
     purchaseEntryPopupOpen,
@@ -299,6 +303,22 @@ export function PurchaseEntryView({ model, ui }: { model: PurchaseEntryModel; ui
               <SearchSelect testId="purchase-vendor" label="거래처" required value={purchaseHeader.vendor} options={vendorOptions} onChange={(v) => setPurchaseHeader({ ...purchaseHeader, vendor: v })} placeholder="거래처명 일부 입력" />
               <SearchSelect testId="purchase-warehouse" label="창고" required value={purchaseHeader.warehouse} options={warehouseNames} onChange={(v) => setPurchaseHeader({ ...purchaseHeader, warehouse: v })} placeholder="창고명 일부 입력" />
             </div>
+            {recentOrders.length > 0 && (
+              <section aria-label="최근 구매내역" style={{ marginBlock: 14 }}>
+                <strong>최근 구매내역</strong>
+                {recentOrders.map(order => (
+                  <div key={order.id} style={{ display: "flex", alignItems: "center", gap: 10, paddingBlock: 6, borderBottom: "1px solid #dce5ef" }}>
+                    <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+                      <small style={{ display: "block", color: "#475569" }}>{order.date} · {order.warehouse} · {money(order.total)}원</small>
+                      <b>{order.rows[0]?.item} {order.rows[0]?.spec}{order.rows.length > 1 ? " 외 " + (order.rows.length - 1) + "건" : ""}</b>
+                    </div>
+                    <button type="button" disabled={purchaseSaving || purchaseUploading}
+                      style={{ width: "auto", flexShrink: 0, minHeight: 44, color: "#1d4ed8", background: "#eff6ff" }}
+                      onClick={() => reorderPurchase(order)}>불러오기</button>
+                  </div>
+                ))}
+              </section>
+            )}
             {suggestedPurchases.length > 0 && (
               <div style={{ marginBlock: 12 }}>
                 <strong>거래처 추천 품목</strong>

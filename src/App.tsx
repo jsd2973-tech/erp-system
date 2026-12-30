@@ -1,4 +1,4 @@
-import { reorderDraft, vendorPicks } from "./features/purchase/reorder";
+import { reorderDraft, vendorPicks, recentVendorOrders, hasStartedLines } from "./features/purchase/reorder";
 import PushSettings, { disableDevicePush } from "./features/push/PushSettings";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as XLSX from "xlsx-js-style";
@@ -3646,17 +3646,15 @@ export default function App() {
 
 
   const reorderPurchase = (source: Purchase) => {
-    if (!canCreateRecords || !canAccessTab("new") || purchaseSavingRef.current || purchaseUploading) return;
-    if (!source.rows?.length) return alert("복사할 구매 품목이 없습니다.");
-    if ((hasPurchaseFormValue() || linkingReceiptPhotoId || rows.length > 1) &&
-        !window.confirm("작성 중인 구매 내용을 교체할까요? 저장한 원본은 유지됩니다.")) return;
-    const draft = reorderDraft(source, getTodayKey(), emptyRow);
-    clearPurchaseForm();
-    setPurchaseEntryPopupOpen(false);
-    setPurchaseHeader(draft.header);
+    if (editingPurchaseId || !canCreateRecords || !canAccessTab("new") || !canAccessTab("list") ||
+        purchaseSavingRef.current || purchaseUploading || !source.rows?.length ||
+        source.vendor.trim() !== purchaseHeader.vendor.trim()) return;
+    if (hasStartedLines(rows) && !window.confirm("작성 중인 품목을 이 구매 건의 전체 품목으로 교체할까요? 날짜와 첨부파일은 유지됩니다.")) return;
+    const draft = reorderDraft(source, purchaseHeader.date || getTodayKey(), emptyRow);
+    purchaseRetryManagerRef.current.clear();
+    setPurchaseHeader(prev => ({ ...prev, warehouse: prev.warehouse || draft.header.warehouse }));
     setRows(draft.rows);
-    setMenuTab("new");
-    showToast("재구매 초안입니다. 수량·단가·부가세를 확인한 후 저장하세요.");
+    showToast("품목을 불러왔습니다. 수량·단가·부가세를 확인한 후 저장하세요.", "info");
   };
 
   const editPurchase = (p: Purchase) => {
@@ -3937,6 +3935,14 @@ const purchasePriceHistoryMap = useMemo(
       { excludePurchaseIds: editingPurchaseId ? [editingPurchaseId] : [], asOf: purchaseHeader.date || getTodayKey() },
     ),
     [purchases, editingPurchaseId, purchaseHeader.date]
+  );
+
+  const allowRecentOrders = !editingPurchaseId && canCreateRecords && canAccessTab("new") &&
+    canAccessTab("list") && (menuTab === "new" || purchaseEntryPopupOpen);
+  const orderDate = purchaseHeader.date || getTodayKey();
+  const recentOrders = useMemo(
+    () => allowRecentOrders ? recentVendorOrders(purchases, purchaseHeader.vendor, orderDate) : [],
+    [allowRecentOrders, purchases, purchaseHeader.vendor, orderDate]
   );
 
   const suggestedPurchases = useMemo(
@@ -7197,6 +7203,8 @@ const purchasePriceHistoryMap = useMemo(
             itemOptions,
             rows,
             setRows,
+            recentOrders,
+            reorderPurchase,
             suggestedPurchases,
             getPurchasePriceHistoryForRow,
             setPurchasePriceHistoryModal,
@@ -7217,7 +7225,7 @@ const purchasePriceHistoryMap = useMemo(
           ui={{ Field, DateInput, SearchSelect, AttachmentGroup, ScrollTable, money }}
         />
 
-        {menuTab === "list" && <PurchaseList onReorder={canCreateRecords && canAccessTab("new") ? reorderPurchase : undefined} purchases={filteredPurchases} maintenancePurchaseLinks={maintenancePurchaseLinks} search={purchaseSearch} setSearch={setPurchaseSearch} editPurchase={editPurchase} deletePurchase={deletePurchase} isAdmin={canEditDeleteRecords} canUpdateTaxInvoice={canCreateRecords} taxInvoiceSavingId={purchaseTaxInvoiceSavingId} onUpdateTaxInvoice={updatePurchaseTaxInvoiceStatus} paymentSavingId={purchasePaymentSavingId} onUpdatePayment={updatePurchasePaymentStatus} receiptSavingId={purchaseReceipt.savingId} onUpdateReceipt={purchaseReceipt.updateReceipt} onLinkPhoto={openPurchasePhotoPicker} onQuickPurchase={openPurchaseEntryPopup} onImportPurchaseExcel={importPurchaseHistoryExcel} ui={purchaseScreensUi} />}
+        {menuTab === "list" && <PurchaseList purchases={filteredPurchases} maintenancePurchaseLinks={maintenancePurchaseLinks} search={purchaseSearch} setSearch={setPurchaseSearch} editPurchase={editPurchase} deletePurchase={deletePurchase} isAdmin={canEditDeleteRecords} canUpdateTaxInvoice={canCreateRecords} taxInvoiceSavingId={purchaseTaxInvoiceSavingId} onUpdateTaxInvoice={updatePurchaseTaxInvoiceStatus} paymentSavingId={purchasePaymentSavingId} onUpdatePayment={updatePurchasePaymentStatus} receiptSavingId={purchaseReceipt.savingId} onUpdateReceipt={purchaseReceipt.updateReceipt} onLinkPhoto={openPurchasePhotoPicker} onQuickPurchase={openPurchaseEntryPopup} onImportPurchaseExcel={importPurchaseHistoryExcel} ui={purchaseScreensUi} />}
 
         {menuTab === "status" && <PurchaseStatus purchases={purchases} ui={purchaseScreensUi} />}
 

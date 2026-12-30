@@ -31,3 +31,16 @@ export function addVendorPick(rows: PurchaseRow[], pick: PurchasePriceHistoryEnt
     !r.supply && !r.vat && !r.total);
   return index < 0 ? [...rows, next] : rows.map((r, i) => i === index ? next : r);
 }
+
+export function recentVendorOrders(purchases: Purchase[], vendor: string, asOf: string) {
+  const name = vendor.trim();
+  if (!name) return [];
+  return purchases.filter(p => p.vendor?.trim() === name && p.date && p.date <= asOf && p.rows?.length)
+    .sort((a, b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id)))
+    .slice(0, 3);
+}
+
+export function hasStartedLines(rows: PurchaseRow[]) {
+  return rows.length > 1 || rows.some(r => r.item || r.spec || r.unit || r.qty !== "" || r.price !== "" ||
+    r.supply || r.vat || r.total);
+}
