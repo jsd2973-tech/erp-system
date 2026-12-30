@@ -1,3 +1,4 @@
+import { addVendorPick, type vendorPicks } from "./reorder";
 import type { ComponentType, Dispatch, ReactNode, SetStateAction } from "react";
 import { Plus, RotateCcw, Save, Trash2, Upload, X } from "lucide-react";
 import {
@@ -64,6 +65,7 @@ export type PurchaseEntryUi = {
 };
 
 export type PurchaseEntryModel = {
+  suggestedPurchases: ReturnType<typeof vendorPicks>;
   menuTab: string;
   purchaseEntryPopupOpen: boolean;
   setPurchaseEntryPopupOpen: (open: boolean) => void;
@@ -245,6 +247,7 @@ export function PurchasePriceHistoryModal({ ui, history, onClose }: { ui: Purcha
 
 export function PurchaseEntryView({ model, ui }: { model: PurchaseEntryModel; ui: PurchaseEntryUi }) {
   const {
+    suggestedPurchases,
     menuTab,
     purchaseEntryPopupOpen,
     setPurchaseEntryPopupOpen,
@@ -296,6 +299,25 @@ export function PurchaseEntryView({ model, ui }: { model: PurchaseEntryModel; ui
               <SearchSelect testId="purchase-vendor" label="거래처" required value={purchaseHeader.vendor} options={vendorOptions} onChange={(v) => setPurchaseHeader({ ...purchaseHeader, vendor: v })} placeholder="거래처명 일부 입력" />
               <SearchSelect testId="purchase-warehouse" label="창고" required value={purchaseHeader.warehouse} options={warehouseNames} onChange={(v) => setPurchaseHeader({ ...purchaseHeader, warehouse: v })} placeholder="창고명 일부 입력" />
             </div>
+            {suggestedPurchases.length > 0 && (
+              <div style={{ marginBlock: 12 }}>
+                <strong>거래처 추천 품목</strong>
+                <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBlock: 8 }}>
+                  {suggestedPurchases.map(({ key, latest, count }) => {
+                    const added = rows.some(r => r.item === latest.item && (r.spec || "") === latest.spec && (r.unit || "") === (latest.unit || ""));
+                    return <button key={key} type="button" disabled={added || purchaseSaving}
+                      style={{ display: "grid", flexShrink: 0, textAlign: "left", gap: 4, padding: 10, whiteSpace: "normal", maxWidth: 240, overflowWrap: "anywhere" }}
+                      onClick={() => {
+                        const blank = emptyRow();
+                        setRows(prev => addVendorPick(prev, latest, blank));
+                      }}>
+                      <b>{added ? "추가됨" : "+"} {latest.item} {latest.spec} {latest.unit}</b>
+                      <span>최근 {money(latest.price)}원 · {latest.date} · {count}회</span>
+                    </button>;
+                  })}
+                </div>
+              </div>
+            )}
             <div className="table-wrap entry-desktop-table">
               <table>
                 <colgroup>
