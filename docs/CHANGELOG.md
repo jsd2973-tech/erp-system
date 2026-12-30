@@ -1,5 +1,9 @@
 # CHANGELOG.md — 태명산업개발 ERP 개발 및 운영 반영 이력
 
+### 2026-12-30 · feat/purchase-picker-layout
+
+Codex · 49d3bad · PurchaseEntry.tsx, erpListDesign.css. 최근 구매와 추천 품목의 합계와 단가를 구분하고 팝업 대비 개선. 예시 데이터 Chromium 10개 너비 및 기존 단위 테스트 5건 확인. 운영 미배포.
+
 ### 2026-12-30 · feat/recent-vendor-orders
 
 Codex · c2ce635 · App.tsx, PurchaseEntry, PurchaseScreens, reorder.ts, 테스트. 구매조회 재구매 제거 및 신규 입력 내 최근 3건 불러오기. 모듈 타입 검사 및 관련 테스트 5건 통과. 운영 미배포.
